@@ -1,0 +1,27 @@
+{
+  "description": "Shared cases for the aurora forecast rule. The classic dashboard (app/static/js/aurora_forecast.js) and the AWP card (../AWP/site/awp/forecast.ts) must reach the same level for each case. Station values are ΔX in nT against the 12-hour mean, reported `ageMinutes` ago (default 1). Solar wind values are constant over the last 15 minutes. `expected` is none, watch, alert or storm.",
+  "now": "2026-11-22T20:00:00Z",
+  "places": {
+    "savar": { "name": "Sävar", "lat": 63.903, "lon": 20.547 },
+    "stockholm": { "name": "Stockholm", "lat": 59.329, "lon": 18.069 },
+    "kiruna": { "name": "Kiruna", "lat": 67.855, "lon": 20.225 }
+  },
+  "cases": [
+    { "name": "quiet stations and northward Bz", "place": "savar", "sun": -25, "fmi": { "PEL": -4 }, "irf": { "LYC": 1 }, "wind": { "bz": 2 }, "expected": "none" },
+    { "name": "one disturbed FMI station is a watch", "place": "savar", "sun": -25, "fmi": { "SOD": -83 }, "expected": "watch" },
+    { "name": "one disturbed Swedish station is a watch", "place": "savar", "sun": -25, "irf": { "LYC": -50 }, "expected": "watch" },
+    { "name": "two agreeing stations are an alert", "place": "savar", "sun": -25, "fmi": { "MUO": -145, "PEL": -115 }, "expected": "alert" },
+    { "name": "a station with southward Bz is an alert", "place": "savar", "sun": -25, "fmi": { "PEL": -45 }, "wind": { "bz": -3 }, "expected": "alert" },
+    { "name": "strongly southward Bz alone is a watch", "place": "savar", "sun": -25, "wind": { "bz": -6 }, "expected": "watch" },
+    { "name": "Kp 5 alone is a watch", "place": "savar", "sun": -25, "kp": 5, "expected": "watch" },
+    { "name": "Kp 5 with a station is an alert", "place": "savar", "sun": -25, "fmi": { "SOD": -40 }, "kp": 5.33, "expected": "alert" },
+    { "name": "transverse solar wind with a station is an alert", "place": "savar", "sun": -25, "fmi": { "PEL": -40 }, "wind": { "bz": 1, "by": -9, "density": 12, "speed": 520, "bt": 12 }, "expected": "alert" },
+    { "name": "Hp30 8 is strong activity", "place": "savar", "sun": -25, "hp30": 8, "expected": "storm" },
+    { "name": "Bz -11 is strong activity", "place": "savar", "sun": -25, "wind": { "bz": -11 }, "expected": "storm" },
+    { "name": "daylight shows no level", "place": "savar", "sun": -3, "fmi": { "SOD": -83 }, "expected": "none" },
+    { "name": "a station older than 30 minutes does not count", "place": "savar", "sun": -25, "fmi": { "SOD": -83 }, "ageMinutes": { "SOD": 45 }, "expected": "none" },
+    { "name": "Stockholm counts a poleward station 893 km away", "place": "stockholm", "sun": -25, "fmi": { "PEL": -60 }, "expected": "watch" },
+    { "name": "Stockholm ignores a poleward station beyond 1,000 km", "place": "stockholm", "sun": -25, "fmi": { "KIL": -90 }, "expected": "none" },
+    { "name": "Kiruna ignores an equatorward station beyond 750 km", "place": "kiruna", "sun": -25, "fmi": { "TAR": -80 }, "expected": "none" }
+  ]
+}
