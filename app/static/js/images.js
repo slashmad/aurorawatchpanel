@@ -17,7 +17,6 @@ export function setupImages() {
     { label: "SDO/AIA 193", id: "sdo193" },
     { label: "SDO/AIA 211", id: "sdo211" },
     { label: "SDO/AIA 304", id: "sdo304" },
-    { label: "SDO/AIA HMIIF", id: "sdohmiif" },
     { label: "Synoptic Map", id: "synoptic" }
   ];
 
@@ -107,7 +106,6 @@ function labelToContainer(label) {
   if (label === "SDO/AIA 193") return "sdo193-container";
   if (label === "SDO/AIA 211") return "sdo211-container";
   if (label === "SDO/AIA 304") return "sdo304-container";
-  if (label === "SDO/AIA HMIIF") return "sdohmiif-container";
   if (label === "Synoptic Map") return "synoptic-container";
   return "";
 }

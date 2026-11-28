@@ -6,7 +6,6 @@ const expectedLabels = [
   'SDO/AIA 193',
   'SDO/AIA 211',
   'SDO/AIA 304',
-  'SDO/AIA HMIIF',
   'Synoptic Map',
 ];
 const localOrigin = `http://127.0.0.1:${process.env.PLAYWRIGHT_PORT ?? '18081'}`;

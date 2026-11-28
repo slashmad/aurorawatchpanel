@@ -29,7 +29,13 @@
 
 		<script src="/static/js/coronal_hole_calendar.js"></script>
 
-		<script src="/static/js/main.min.js?v=20261121" type="module" defer></script>
+		<script src="/static/js/main.min.js?v=20261127-lightning" type="module" defer></script>
+
+		<!-- Umami: cookieless visitor statistics, self-hosted on stats.slashmad.com -->
+		<script defer src="https://stats.slashmad.com/script.js" data-website-id="bf68bfb4-652a-47a2-bc5c-6bceef74866b"></script>
+
+		<!-- Mastodon profile verification (rel="me") -->
+		<link rel="me" href="https://mastodon.social/@robinstolpe">
 
 	</head>
 <body>
@@ -45,6 +51,13 @@
 <symbol id="aurora-solar-images" viewBox="0 0 32 32"><g stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><g fill="var(--aurora-icon-accent, currentColor)" stroke="none" opacity=".13"><circle cx="16" cy="16" r="7"/></g><g fill="none" stroke="currentColor"><circle cx="16" cy="16" r="7"/></g><g fill="none" stroke="var(--aurora-icon-accent, currentColor)"><path d="M16 2.5v2.8m0 21.4v2.8M2.5 16h2.8m21.4 0h2.8M6.45 6.45l2 2m15.1 15.1 2 2M6.45 25.55l2-2m15.1-15.1 2-2"/></g><g fill="none" stroke="var(--aurora-icon-accent, currentColor)"><path d="M12.4 15.5a3.8 3.8 0 0 1 5.8-2.6"/></g></g></symbol>
 <symbol id="aurora-noaa-forecast" viewBox="0 0 32 32"><g stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><g fill="var(--aurora-icon-accent, currentColor)" stroke="none" opacity=".13"><path d="M19 4v7h7Z"/></g><g fill="none" stroke="currentColor"><path d="M19 4H8a2 2 0 0 0-2 2v20a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2V11Z"/></g><g fill="none" stroke="currentColor"><path d="M19 4v7h7M10 10h4"/></g><g fill="var(--aurora-icon-accent, currentColor)" stroke="none" opacity=".13"><path d="m10 23 4-5 4 3 4-6v9H10Z"/></g><g fill="none" stroke="var(--aurora-icon-accent, currentColor)"><path d="m10 23 4-5 4 3 4-6"/></g></g></symbol>
 <symbol id="aurora-support" viewBox="0 0 32 32"><!-- added for the support tab, same style as the set --><g stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><g fill="var(--aurora-icon-accent, currentColor)" stroke="none" opacity=".13"><path d="M16 26.5S5 19.6 5 12.3A5.8 5.8 0 0 1 16 9.6a5.8 5.8 0 0 1 11 2.7c0 7.3-11 14.2-11 14.2Z"/></g><g fill="none" stroke="currentColor"><path d="M16 26.5S5 19.6 5 12.3A5.8 5.8 0 0 1 16 9.6a5.8 5.8 0 0 1 11 2.7c0 7.3-11 14.2-11 14.2Z"/></g><g fill="none" stroke="var(--aurora-icon-accent, currentColor)"><path d="M10.5 12.2a3 3 0 0 1 3-2.4"/></g></g></symbol>
+<symbol id="aurora-radar-lightning" viewBox="0 0 32 32">
+  <g stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M24.2 7.2a12 12 0 1 0 3.3 12.2M11 10.8a7.2 7.2 0 0 0 0 10.4" fill="none" stroke="currentColor"/>
+    <path d="m18 7-6.5 10H17l-2 7 8.5-10H18Z" fill="var(--aurora-icon-accent, currentColor)" opacity=".13"/>
+    <path d="m18 7-6.5 10H17l-2 7 8.5-10H18Z" fill="none" stroke="var(--aurora-icon-accent, currentColor)"/>
+  </g>
+</symbol>
 </svg>
   <nav id="leftbar">
     <button class="leftbar-btn" data-section="location" title="Location & overview" aria-label="Location & overview">
@@ -73,6 +86,9 @@
     </button>
     <button class="leftbar-btn" data-section="noaa" title="NOAA forecasts" aria-label="NOAA forecasts">
       <svg class="aurora-nav-icon" viewBox="0 0 32 32" aria-hidden="true" focusable="false"><use href="#aurora-noaa-forecast"></use></svg>
+    </button>
+    <button class="leftbar-btn" data-section="radar-lightning" title="Lightning Tracker" aria-label="Lightning Tracker">
+      <svg class="aurora-nav-icon" viewBox="0 0 32 32" aria-hidden="true" focusable="false"><use href="#aurora-radar-lightning"></use></svg>
     </button>
     <button class="leftbar-btn" data-section="support" title="Support the project" aria-label="Support the project">
       <svg class="aurora-nav-icon" viewBox="0 0 32 32" aria-hidden="true" focusable="false"><use href="#aurora-support"></use></svg>
@@ -293,6 +309,57 @@
 <section class="tab-panel" data-section="cloudmap">
   <div class="cloudmap-iframe" id="windy-iframe-anchor"></div>
 </section>
+<section class="tab-panel" data-section="radar-lightning">
+  <div class="lightning-tracker">
+    <header class="lt-header">
+      <h2>Lightning Tracker</h2>
+      <button type="button" id="lt-center">Selected location</button>
+    </header>
+    <div class="lt-map-area">
+      <div id="lt-map" aria-label="Map of lightning strikes and precipitation"></div>
+      <details class="lt-menu">
+        <summary>Map controls</summary>
+        <div class="lt-controls">
+          <div class="lt-top-controls" aria-label="Map layers and time">
+            <label><input type="checkbox" id="lt-strikes" checked> Lightning</label>
+            <label><input type="checkbox" id="lt-radar" checked> Radar</label>
+            <output id="lt-frame-label" for="lt-timeline">Waiting for data</output>
+          </div>
+          <div class="lt-player">
+            <button type="button" id="lt-play" disabled>Play</button>
+            <input type="range" id="lt-timeline" min="0" max="0" value="0" aria-label="Map time" disabled>
+            <button type="button" id="lt-live" aria-pressed="true" disabled>Latest</button>
+          </div>
+          <div class="lt-legends">
+            <div aria-label="Time since the strike">Strike age
+              <span style="--swatch: #fff27b">0–5</span>
+              <span style="--swatch: #ffb554">5–15</span>
+              <span style="--swatch: #ff7362">15–30</span>
+              <span style="--swatch: #c88dfc">30–60 min</span>
+            </div>
+            <div aria-label="Precipitation intensity in millimetres per hour">Rain or snow
+              <span style="--swatch: #91e4ff">0.03</span>
+              <span style="--swatch: #5ed7ff">0.05</span>
+              <span style="--swatch: #00aaff">0.2</span>
+              <span style="--swatch: #0080ff">1</span>
+              <span style="--swatch: #0055ff">5</span>
+              <span style="--swatch: #7a0087">15+ mm/h</span>
+              <span style="--swatch: #6e8196">No data</span>
+            </div>
+          </div>
+        </div>
+      </details>
+    </div>
+    <footer class="lt-status">
+      <p id="lt-summary" role="status">Loading FMI lightning observations…</p>
+      <p class="lt-sources"><span id="lt-radar-status">Loading Yr radar…</span> ·
+        <a href="https://en.ilmatieteenlaitos.fi/open-data" target="_blank" rel="noopener">FMI</a> ·
+        <a href="https://beta.yr-maps.met.no/" target="_blank" rel="noopener">MET Norway / Yr</a> ·
+        <a href="https://creativecommons.org/licenses/by/4.0/" target="_blank" rel="noopener">CC BY 4.0</a>
+      </p>
+    </footer>
+  </div>
+</section>
 <section class="tab-panel" data-section="lightpollution">
   <div class="lightpollution-iframe" id="lightpollution-iframe-anchor"></div>
 </section>
@@ -502,7 +569,6 @@
 				<option value="SDO_171_">SDO/AIA 171</option>
 				<option value="SDO_304_">SDO/AIA 304</option>
 				<option value="SDO_131_">SDO/AIA 131</option>
-				<option value="SDO_HMIIF_">SDO/AIA HMIIF</option>
     </select>
     <input type="date" id="solar-panel-timelapse-date" class="solar-timelapse-date" />
     <button id="timelapse-show-btn" class="solar-timelapse-show">
@@ -692,7 +758,6 @@
 			<option value="SDO_171_">SDO/AIA 171</option>
 			<option value="SDO_304_">SDO/AIA 304</option>
 			<option value="SDO_131_">SDO/AIA 131</option>
-			<option value="SDO_HMIIF_">SDO/AIA HMIIF</option>
 		</select>
 		<button id="timelapse-overlay-show">Show</button>
 		<button id="timelapse-play-continuous"><i class="fa fa-forward"></i> Play from this date</button>
@@ -747,7 +812,6 @@
 				<option value="SDO_171_">SDO/AIA 171</option>
 				<option value="SDO_304_">SDO/AIA 304</option>
 				<option value="SDO_131_">SDO/AIA 131</option>
-				<option value="SDO_HMIIF_">SDO/AIA HMIIF</option>
 			</select>
 			<button id="solar-overlay-timelapse-show">Show</button>
 			<button id="solar-overlay-timelapse-close" title="Close"><i class="fa fa-xmark"></i></button>

@@ -27,6 +27,7 @@ from routes_solar import router as solar_router
 from routes_skyfield import router as astro_router
 from routes_weather import weather_router
 from routes_coronal_holes import router as coronal_router
+from routes_lightning_tracker import router as lightning_tracker_router
 
 app = FastAPI(
     title="Aurora Watch Nextgen API",
@@ -46,6 +47,7 @@ app.include_router(solar_router, prefix="/api/solar")
 app.include_router(astro_router, prefix="/astro")
 app.include_router(weather_router)
 app.include_router(coronal_router, prefix="/api")
+app.include_router(lightning_tracker_router)
 
 BASE_DIR = Path(__file__).resolve().parent
 STATIC_DIR = BASE_DIR / "static"
@@ -70,7 +72,7 @@ templates = Jinja2Templates(directory=str(TEMPLATE_DIR))
 # HEAD too: uptime monitors, link checkers and the README status badge use it.
 @app.api_route("/", methods=["GET", "HEAD"], response_class=HTMLResponse)
 async def index(request: Request):
-    images = {"SDO/AIA 193": [], "SDO/AIA 211": [], "SDO/AIA 171": [], "SDO/AIA 304": [], "SDO/AIA 131": [], "SDO/AIA HMIIF": [], "Synoptic Map": []}
+    images = {label: [] for label in IMAGE_CATEGORIES}
     return templates.TemplateResponse(
         request=request,
         name="index.html",
@@ -90,7 +92,7 @@ async def index(request: Request):
 
 IMAGE_CATEGORIES = {
     "SDO/AIA 131": "SDO_131", "SDO/AIA 171": "SDO_171", "SDO/AIA 193": "SDO_193",
-    "SDO/AIA 211": "SDO_211", "SDO/AIA 304": "SDO_304", "SDO/AIA HMIIF": "SDO_HMIIF",
+    "SDO/AIA 211": "SDO_211", "SDO/AIA 304": "SDO_304",
     "Synoptic Map": "Synoptic",
 }
 _image_indexes = {}
@@ -184,6 +186,14 @@ def _allsky_parse_local_filename(fn: str):
 def _allsky_local_day_dir(root: Path, ymd: str) -> Path:
     # ymd: YYYYMMDD -> root/YYYY/MM/DD
     return root / ymd[0:4] / ymd[4:6] / ymd[6:8]
+
+def _allsky_local_files(root: Path, ymd: str) -> list[str] | None:
+    day_dir = _allsky_local_day_dir(root, ymd)
+    if not day_dir.exists():
+        return None
+    return [p.name for p in day_dir.iterdir()
+            if p.is_file() and p.suffix.lower() in (".jpg", ".jpeg", ".png")
+            and _allsky_parse_local_filename(p.name)]
 
 def _allsky_local_urls(root: Path, thumb_dir: str, ymd: str, filename: str):
     # served via /data mount: /data/images/lyckebocam/...
@@ -343,7 +353,7 @@ def allsky_latest(cam: str = "ytterboda", date: str | None = None):
     cam: ytterboda | tavelsjo | kiruna
     date:
       - ytterboda: YYYYMMDD
-      - tavelsjo: YYYYMMDD (mapped to YYYY/MM/DD on disk)
+      - tavelsjo: YYYYMMDD in camera local time (mapped to YYYY/MM/DD on disk)
       - kiruna: YYYYMMDD (UTC day)
     """
     try:
@@ -352,11 +362,23 @@ def allsky_latest(cam: str = "ytterboda", date: str | None = None):
         return JSONResponse({"error": str(e)}, status_code=400)
 
     now = time.time()
+    cfg = ALLSKY_CAMERAS[cam]
+    camera_today = None
+    selection = None
+    if cfg["type"] == "local":
+        if date and re.fullmatch(r"\d{8}", date):
+            pick_ymd = date
+        else:
+            # Tavelsjö filenames and archive directories follow the camera's
+            # Stockholm calendar even though the filenames have a Z suffix.
+            camera_today = datetime.fromtimestamp(now, pytz.timezone("Europe/Stockholm")).date()
+            pick_ymd = camera_today.strftime("%Y%m%d")
+        selection = (pick_ymd, camera_today is not None)
+
     cached = _ALLSKY_CACHE_BY_CAM.get(cam)
-    if cached and cached.get("data") and (now - cached["ts"] < 20):
+    if cached and cached.get("data") and cached.get("selection") == selection and (now - cached["ts"] < 20):
         return cached["data"]
 
-    cfg = ALLSKY_CAMERAS[cam]
     out = None
 
     if cfg["type"] == "remote_slashmad":
@@ -366,23 +388,18 @@ def allsky_latest(cam: str = "ytterboda", date: str | None = None):
         root = Path(cfg["root"])
         thumb_dir = cfg.get("thumb_dir", "thumbnails")
 
-        # pick date
-        if date and re.fullmatch(r"\d{8}", date):
-            pick_ymd = date
-        else:
-            pick_ymd = datetime.utcnow().strftime("%Y%m%d")
-
-        day_dir = _allsky_local_day_dir(root, pick_ymd)
-        if not day_dir.exists():
+        files = _allsky_local_files(root, pick_ymd)
+        if not files and camera_today is not None:
+            yesterday = (camera_today - timedelta(days=1)).strftime("%Y%m%d")
+            previous_files = _allsky_local_files(root, yesterday)
+            if previous_files:
+                pick_ymd, files = yesterday, previous_files
+        if files is None:
             return {"error": f"No local AllSky folder for {pick_ymd}"}
-
-        files = [p.name for p in day_dir.iterdir() if p.is_file() and p.suffix.lower() in (".jpg", ".jpeg", ".png")]
-        files = [fn for fn in files if _allsky_parse_local_filename(fn)]
         if not files:
             return {"error": f"No local AllSky images found for {pick_ymd}"}
 
-        files.sort()
-        filename = files[-1]
+        filename = max(files)
         parsed = _allsky_parse_local_filename(filename)
         captured = ""
         if parsed:
@@ -398,7 +415,10 @@ def allsky_latest(cam: str = "ytterboda", date: str | None = None):
     else:
         out = {"error": f"Unsupported cam type: {cfg['type']}"}
 
-    _ALLSKY_CACHE_BY_CAM[cam] = {"ts": now, "data": out}
+    entry = {"ts": now, "data": out}
+    if selection is not None:
+        entry["selection"] = selection
+    _ALLSKY_CACHE_BY_CAM[cam] = entry
     return out
 
 
@@ -432,12 +452,10 @@ def allsky_thumbnails(cam: str = "ytterboda", date: str | None = None):
     elif cfg["type"] == "local":
         root = Path(cfg["root"])
         thumb_dir = cfg.get("thumb_dir", "thumbnails")
-        day_dir = _allsky_local_day_dir(root, pick_date)
-        if not day_dir.exists():
+        files = _allsky_local_files(root, pick_date)
+        if files is None:
             data = {"date": pick_date, "items": []}
         else:
-            files = [p.name for p in day_dir.iterdir() if p.is_file() and p.suffix.lower() in (".jpg", ".jpeg", ".png")]
-            files = [fn for fn in files if _allsky_parse_local_filename(fn)]
             files.sort(reverse=True)
 
             items = []
@@ -1013,7 +1031,7 @@ _RELATIVE_SERIES_SQL = """
                COUNT(*) OVER () AS n,
                AVG({column}) OVER () AS base
         FROM {table}
-        WHERE station = %s AND timestamp >= %s AND {column} IS NOT NULL
+        WHERE station = %s AND timestamp >= %s AND {valid_sample}
     ), chunked AS (
         SELECT timestamp, v, rn, n, base,
                CASE WHEN rn = 1 OR rn = n THEN -1
@@ -1036,8 +1054,14 @@ def query_relative_series(cur, table, column, station, cutoff, max_points=MAGNET
     """Downsampled series of `column` relative to its window mean (see above).
 
     `table` and `column` must come from the endpoints' fixed allowlists.
-    Returns [] when the station has no non-null values in the window.
+    Returns [] when the station has no valid values in the window.
     """
+    valid_sample = f"{column} IS NOT NULL"
+    if table == "magnetometer" and station == "TOP":
+        # Older TOP minute rows can contain IAGA fill values such as 99999.
+        # Exclude them before calculating the mean or selecting the latest row.
+        valid_sample = f"ABS({column}) < 88888"
+
     if latest_only:
         # Same baseline and final non-null sample as the chart, without sorting
         # or transferring the full time series for each station in the forecast.
@@ -1045,12 +1069,13 @@ def query_relative_series(cur, table, column, station, cutoff, max_points=MAGNET
             SELECT sample.timestamp, sample.{column} AS v, window_stats.base
             FROM (SELECT AVG({column}) AS base, MAX(timestamp) AS latest
                   FROM {table} WHERE station = %s AND timestamp >= %s
-                  AND {column} IS NOT NULL) AS window_stats
+                  AND {valid_sample}) AS window_stats
             JOIN {table} AS sample ON sample.station = %s AND sample.timestamp = window_stats.latest
         """, (station, cutoff, station))
     else:
         buckets = max(1, (max_points - 2) // 2)
-        cur.execute(_RELATIVE_SERIES_SQL.format(table=table, column=column), (station, cutoff, buckets, max_points))
+        cur.execute(_RELATIVE_SERIES_SQL.format(table=table, column=column, valid_sample=valid_sample),
+                    (station, cutoff, buckets, max_points))
     rows = cur.fetchall()
     if not rows:
         return []

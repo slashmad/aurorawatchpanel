@@ -2512,6 +2512,216 @@ span:hover > .rt-tooltip {
   --aurora-icon-accent: currentColor;
 }
 
+.tab-panels-wrapper:has(> .tab-panel[data-section="radar-lightning"].active) {
+  min-height: 0;
+}
+
+.tab-panel[data-section="radar-lightning"] {
+  height: 100vh;
+  height: 100dvh;
+  min-height: 0;
+  padding: 0;
+  overflow: hidden;
+}
+
+.tab-panel[data-section="radar-lightning"].active {
+  animation: none;
+}
+
+.lightning-tracker {
+  display: grid;
+  grid-template-rows: auto minmax(0, 1fr) auto;
+  height: 100%;
+  min-width: 0;
+  overflow: hidden;
+  background: #192330;
+  color: #e5edf6;
+}
+
+.lt-header,
+.lt-top-controls,
+.lt-player,
+.lt-legends {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.55rem 1rem;
+}
+
+.lt-header {
+  justify-content: space-between;
+  padding: 0.65rem 0.9rem;
+  background: #242f40;
+}
+
+.lt-header h2 {
+  margin: 0;
+  font-size: 1.2rem;
+  color: #6bdef5;
+}
+
+.lt-map-area {
+  position: relative;
+  min-height: 0;
+}
+
+#lt-map {
+  z-index: 0;
+  height: 100%;
+  background: #293441;
+}
+
+#lt-map .leaflet-popup-content-wrapper,
+#lt-map .leaflet-popup-tip {
+  background: #202d3e;
+  color: #e5edf6;
+}
+
+#lt-map a.leaflet-popup-close-button {
+  color: #9ae7f7;
+}
+
+.lt-menu {
+  position: absolute;
+  z-index: 1;
+  top: 0.65rem;
+  left: 3.25rem;
+  max-width: min(27rem, calc(100% - 4rem));
+  max-height: calc(100% - 2rem);
+  overflow: auto;
+  overscroll-behavior: contain;
+}
+
+.lt-menu[open] {
+  width: 27rem;
+}
+
+.lt-menu > summary {
+  position: sticky;
+  top: 0;
+  width: fit-content;
+  box-sizing: border-box;
+  align-content: center;
+}
+
+.lt-controls {
+  display: grid;
+  gap: 0.45rem;
+  margin-top: 0.35rem;
+  padding: 0.7rem 0.9rem;
+  border: 1px solid #5b7188;
+  border-radius: 0.35rem;
+  background: #192330;
+}
+
+.lt-menu > summary,
+.lightning-tracker button {
+  min-height: 2.5rem;
+  padding: 0.3rem 0.85rem;
+  border: 1px solid #5b7188;
+  border-radius: 0.35rem;
+  background: #293b50;
+  color: inherit;
+  font: inherit;
+  cursor: pointer;
+}
+
+.lightning-tracker button:disabled {
+  opacity: 0.6;
+  cursor: default;
+}
+
+.lightning-tracker button[aria-pressed="true"]:not(:disabled) {
+  border-color: #6bdef5;
+  color: #8de8fc;
+}
+
+.lightning-tracker input {
+  accent-color: #6bdef5;
+}
+
+.lightning-tracker :focus-visible {
+  outline: 2px solid #6bdef5;
+  outline-offset: 2px;
+}
+
+.lt-menu > summary:focus-visible {
+  outline-offset: -3px;
+}
+
+#lt-frame-label {
+  color: #9ae7f7;
+  font-variant-numeric: tabular-nums;
+}
+
+#lt-timeline {
+  flex: 1;
+  min-width: 5rem;
+  height: 2.25rem;
+}
+
+.lt-legends,
+.lt-sources {
+  color: #bacbdc;
+  font-size: 0.85rem;
+}
+
+.lt-legends div,
+.lt-legends span {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.3rem 0.5rem;
+}
+
+.lt-legends span::before {
+  width: 0.65rem;
+  height: 0.65rem;
+  border-radius: 50%;
+  background: var(--swatch);
+  content: "";
+}
+
+.lt-status {
+  padding: 0.35rem 0.9rem;
+}
+
+.lt-status p {
+  margin: 0;
+}
+
+.lt-sources a {
+  color: #9ae7f7;
+}
+
+@media (max-width: 420px), (max-height: 520px) {
+  .lt-header,
+  .lt-controls,
+  .lt-status {
+    padding: 0.35rem 0.55rem;
+  }
+
+  .lt-header,
+  .lt-top-controls,
+  .lt-player,
+  .lt-legends {
+    gap: 0.25rem 0.5rem;
+  }
+
+  .lt-controls {
+    gap: 0.25rem;
+  }
+
+  .lt-legends div,
+  .lt-legends span {
+    gap: 0.2rem 0.3rem;
+  }
+
+  #lt-center {
+    padding-inline: 0.45rem;
+  }
+}
+
 /* ---- Support tab ---- */
 .support-card { max-width: 480px; }
 .support-body { padding: 0.4rem 0.2rem 0.6rem; font-size: 0.85rem; line-height: 1.45; color: #c9d6e6; }
@@ -2547,9 +2757,21 @@ span:hover > .rt-tooltip {
 }
 
 /* Aurora alert level (aurora_forecast.js) */
+.aurora-status[data-level] {
+  padding: 0.5em 0.65em;
+  border-left: 3px solid var(--aurora-accent);
+  border-radius: 0.25em;
+  background: rgba(255, 255, 255, 0.04);
+  background: color-mix(in srgb, var(--aurora-accent) 10%, transparent);
+}
+.aurora-status-title {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.25em 0.5em;
+}
 .aurora-level-badge {
   display: inline-block;
-  margin-left: 0.35em;
   padding: 0.12em 0.55em;
   border-radius: 1em;
   font-size: 0.72em;
@@ -2559,10 +2781,21 @@ span:hover > .rt-tooltip {
   box-shadow: 0 0 10px rgba(0, 0, 0, 0.35);
 }
 .aurora-action {
-  margin: 0.35em 0 0.3em;
-  padding: 0.3em 0.55em;
-  border-left: 3px solid;
-  background: rgba(255, 255, 255, 0.04);
+  margin-top: 0.35em;
   font-size: 0.8em;
   color: #e6eef7;
 }
+.aurora-evidence,
+.aurora-visibility {
+  margin-top: 0.42em;
+  font-size: 0.7em;
+}
+.aurora-readings {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 0.15em 0.7em;
+  padding-top: 0.15em;
+  font-variant-numeric: tabular-nums;
+}
+.aurora-visibility { color: #c6d3df; }

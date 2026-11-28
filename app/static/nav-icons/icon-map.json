@@ -70,5 +70,13 @@
     "en": "NOAA forecasts",
     "desc": "Rymdväderprognoser och analyser från NOAA SWPC.",
     "file": "09-noaa-forecast.svg"
+  },
+  {
+    "id": "radar-lightning",
+    "section": "radar-lightning",
+    "name": "Radar och blixtar",
+    "en": "Radar & Lightning",
+    "desc": "Nederbördsradar och registrerade blixtnedslag.",
+    "file": "10-radar-lightning.svg"
   }
 ]

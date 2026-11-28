@@ -138,6 +138,30 @@ class RelativeSeriesSqlTests(unittest.TestCase):
         self.assertEqual(got[0]["time"], cutoff)
         self.assert_matches_reference(got, raw[1000:])
 
+    def test_top_chart_and_forecast_exclude_stored_iaga_fill_values(self):
+        now = datetime(2026, 11, 27, 22, 30)
+        with self.db.cursor() as cur:
+            cur.execute(
+                "CREATE TEMPORARY TABLE magnetometer (station VARCHAR(10), timestamp DATETIME, "
+                "kirx DOUBLE, PRIMARY KEY (station, timestamp))"
+            )
+            cur.executemany("INSERT INTO magnetometer VALUES (%s, %s, %s)", [
+                ("TOP", now - timedelta(minutes=4), 16930.0),
+                ("TOP", now - timedelta(minutes=3), 99999.0),
+                ("TOP", now - timedelta(minutes=2), 16932.0),
+                ("TOP", now - timedelta(minutes=1), 88888.0),
+                ("TOP", now, -99999.0),
+            ])
+            series = main.query_relative_series(cur, "magnetometer", "kirx", "TOP", now - timedelta(hours=12))
+            latest = main.query_relative_series(
+                cur, "magnetometer", "kirx", "TOP", now - timedelta(hours=12), latest_only=True
+            )
+        self.assertEqual(series, [
+            {"time": now - timedelta(minutes=4), "value": -1.0},
+            {"time": now - timedelta(minutes=2), "value": 1.0},
+        ])
+        self.assertEqual(latest, series[-1:])
+
     def test_fmi_endpoint_end_to_end(self):
         with self.db.cursor() as cur:
             cur.execute(

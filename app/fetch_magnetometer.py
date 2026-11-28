@@ -84,7 +84,7 @@ def _top_url_for_date(d):
 
 def _iaga_value(token):
     value = float(token)
-    return None if value >= IAGA_MISSING else value
+    return value if abs(value) < IAGA_MISSING else None
 
 
 def parse_kir_iaga(text, since=None):
@@ -175,19 +175,21 @@ def fetch_top():
             if dt < day_cutoff:
                 break
 
-            min_key = dt.strftime("%Y-%m-%d %H:%M")
             try:
-                val = abs(float(toph))
-            except Exception:
+                h, declination, z = (_iaga_value(token) for token in (toph, topd, topz))
+            except ValueError:
+                continue
+            if h is None:
                 continue
 
-            if (min_key not in minute_max) or (val > abs(minute_max[min_key]["kirx"])):
+            min_key = dt.strftime("%Y-%m-%d %H:%M")
+            if (min_key not in minute_max) or (abs(h) > abs(minute_max[min_key]["kirx"])):
                 minute_max[min_key] = {
                     "station": "TOP",
                     "dt": dt.replace(second=0, microsecond=0),
-                    "kirx": float(toph),
-                    "kiry": float(topd),
-                    "kirz": float(topz),
+                    "kirx": h,
+                    "kiry": declination,
+                    "kirz": z,
                     "kirf": None,
                 }
             total_parsed += 1

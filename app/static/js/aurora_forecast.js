@@ -12,6 +12,16 @@ const stationFeeds = [
   { name: 'Swedish network', region: 'Europe', stations: IRF_STATIONS, endpoint: '/magneto/timeseries_multi' },
   { name: 'USGS', region: 'North America', stations: GLOBAL_MAG_STATIONS, endpoint: '/magneto_global/timeseries' },
 ];
+// Regional aurora evidence is local to a station. The Alaska stations are
+// more widely spaced than the Nordic network.
+const REGION_WATCH_RADIUS_KM = { Europe: 750, 'North America': 900 };
+// Southern places see aurora low on the poleward horizon while their own
+// magnetometers stay quiet. Aurora 100–300 km up above a station 1,000 km
+// poleward stands about 2–9° above the horizon, so such stations count too.
+const POLEWARD_VISIBLE_KM = 1000;
+// Beyond this distance the aurora is expected low on the poleward horizon.
+const LOW_HORIZON_KM = 500;
+const STATION_AGREEMENT_MINUTES = 15;
 const lastStationReports = new Map();
 let forecastVersion = 0;
 const BASE_TITLE = document.title || 'Aurora Watch Panel';
@@ -26,11 +36,21 @@ const ALERT_LEVELS = {
 
 // What to do now, including the cloud forecast: a cloudy forecast must not
 // hide a real disturbance, because breaks in the cloud still show aurora.
-function actionAdvice(cloudNow) {
-  if (!Number.isFinite(cloudNow)) return '<b>Look north</b> and check the all-sky cameras below.';
-  if (cloudNow >= 70) return '<b>Look north.</b> Clouds are forecast, but breaks can still reveal aurora — check the all-sky cameras below.';
-  if (cloudNow > 20) return '<b>Look north</b> through the gaps in the clouds, and check the all-sky cameras below.';
-  return '<b>Look north</b> — the sky is forecast to be clear.';
+function actionAdvice(cloudNow, level, lowHorizon = false) {
+  const look = `${level === 'watch' ? 'Look north' : 'Look north now'}${lowHorizon ? ', low on the horizon' : ''}`;
+  if (!Number.isFinite(cloudNow)) return `<b>${look}</b> and check the all-sky cameras below.`;
+  if (cloudNow >= 70) return `<b>${look}.</b> Clouds are forecast, but breaks can still reveal aurora — check the all-sky cameras below.`;
+  if (cloudNow > 20) return `<b>${look}</b> through the gaps in the clouds, and check the all-sky cameras below.`;
+  return `<b>${look}</b> — the sky is forecast to be clear.`;
+}
+
+function isPoleward(station, lat) {
+  return Math.sign(station.lat) === Math.sign(lat) && Math.abs(station.lat) > Math.abs(lat);
+}
+
+// Whether aurora above a station can be seen from the place.
+function auroraVisible(station, lat, radius) {
+  return station.km <= radius || (isPoleward(station, lat) && station.km <= Math.max(radius, POLEWARD_VISIBLE_KM));
 }
 
 function stationDistanceKm(lat, lon, station) {
@@ -68,10 +88,10 @@ async function stationObservations(lat, lon, version) {
     const { snapshot, offline } = data[s.feed.name];
     const rows = snapshot?.data?.[s.id] ?? [];
     const row = latestSample(rows, 'value', 30);
-    const lastTime = row?.time ?? rows.at(-1)?.time ?? snapshot?.missing?.[s.id];
+    const reportedAt = utcMillis(row?.time ?? rows.at(-1)?.time ?? snapshot?.missing?.[s.id]);
     const value = row?.value ?? null;
     return { ...s, value, offline, active: value !== null && Math.abs(value) >= 30,
-      age: Math.floor((Date.now() - utcMillis(lastTime)) / 60000) };
+      reportedAt, age: Math.floor((Date.now() - reportedAt) / 60000) };
   });
 }
 
@@ -93,6 +113,43 @@ function latestSample(rows, field, maxAgeMinutes) {
 
 function latestReading(rows, field, maxAgeMinutes) {
   return latestSample(rows, field, maxAgeMinutes)?.[field] ?? null;
+}
+
+function southwardMinutes(rows, latest) {
+  const end = utcMillis(latest.time);
+  let start = end;
+  for (let i = rows.lastIndexOf(latest) - 1; i >= 0; i--) {
+    const row = rows[i];
+    const time = utcMillis(row.time);
+    if (start - time !== 60000 || !Number.isFinite(row.value) || row.value >= 0) break;
+    start = time;
+  }
+  return (end - start) / 60000;
+}
+
+function recentSpeedRise(rows, latest) {
+  const target = utcMillis(latest.time) - 2 * 3600000;
+  const earlier = rows.findLast(row => {
+    const time = utcMillis(row.time);
+    return time <= target && time >= target - 5 * 60000 && Number.isFinite(row.value);
+  });
+  return earlier ? Math.round(latest.value - earlier.value) : 0;
+}
+
+function magneticEvidence(signal, peers, lat) {
+  if (!peers.length) {
+    const direction = isPoleward(signal, lat) ? (lat >= 0 ? 'north' : 'south') : 'away';
+    return `Magnetic disturbance at ${signal.feed.name} station ${signal.name} (${Math.round(signal.km)} km ${direction}, ΔX ${signal.value} nT, ${signal.age} min ago).`;
+  }
+
+  const reports = [signal, ...peers].sort((a, b) => Math.abs(b.value) - Math.abs(a.value));
+  const sameNetwork = reports.every(s => s.feed === signal.feed);
+  const network = sameNetwork ? `${signal.feed.name} ` : '';
+  const primary = sameNetwork ? '' : ` Primary report: ${signal.feed.name} station ${signal.name}.`;
+  const readings = reports.slice(0, 4).map(s => `<span title="${s.name} · ${Math.round(s.km)} km away · ${s.age} min ago"><b>${s.id}</b> ${s.value} nT</span>`);
+  if (reports.length > readings.length) readings.push(`<span>+${reports.length - readings.length} more</span>`);
+  return `<b>${reports.length} ${network}stations confirm a regional magnetic disturbance.</b>${primary}
+    <div class="aurora-readings"><span>ΔX</span> ${readings.join(' ')}</div>`;
 }
 
 function mergeHeadsUpEvents(events, mergeWindowMinutes = 30) {
@@ -359,10 +416,12 @@ const headsUpBox = document.getElementById("aurora-headsup");
 if (headsUpBox) headsUpBox.innerHTML = headsUpHtml;
 
     // Hämta senaste värden (från arr)
-    const bz = latestReading(bzArr, 'value', 30);
+    const bzSample = latestSample(bzArr, 'value', 30);
+    const bz = bzSample?.value ?? null;
     const by = latestReading(byArr, 'value', 30);
     const dens = latestReading(densityArr, 'value', 30);
-    const speed = latestReading(speedArr, 'value', 30);
+    const speedSample = latestSample(speedArr, 'value', 30);
+    const speed = speedSample?.value ?? null;
     const bt = latestReading(btArr, 'value', 30);
     const hp30 = latestReading(hp30Arr, 'hp30', 90);
     const kp = latestReading(kpArr, 'kp', 30);
@@ -403,59 +462,68 @@ if (headsUpBox) headsUpBox.innerHTML = headsUpHtml;
     const nearest = stations[0];
     const fmi = stations.filter(s => s.feed.name === 'FMI/IMAGE');
     const freshFmi = fmi.filter(s => s.value !== null);
-    // Distance decides which active station to cite within each network.
-    // In Fennoscandia FMI is the primary regional observation; a quiet or
-    // offline station in another network cannot cancel that observation.
-    const signal = freshFmi.find(s => s.active) ?? stations.find(s => s.active);
-    const strongWind = (bz !== null && (bz <= -5 || (bz <= -2 && !!signal)))
-      || (by !== null && by <= -8 && dens >= 10 && speed >= 500 && bt >= 10 && !!signal);
+    const watchRadius = REGION_WATCH_RADIUS_KM[nearest.feed.region];
+    const disturbed = stations.filter(s => s.active);
+    const regional = disturbed.filter(s => auroraVisible(s, lat, watchRadius));
+    // Cite FMI first among regional stations. Nearby activity can be real
+    // even if a single station reports it, but amplitude alone cannot escalate it.
+    const signal = regional.find(s => s.feed.name === 'FMI/IMAGE') ?? regional[0];
+    const peers = signal ? disturbed.filter(peer => peer !== signal
+      && Math.abs(peer.reportedAt - signal.reportedAt) <= STATION_AGREEMENT_MINUTES * 60000
+      && stationDistanceKm(signal.lat, signal.lon, peer) <= watchRadius) : [];
+    const southwardWind = bz !== null && (bz <= -5 || (bz <= -2 && !!signal));
+    const transverseWind = by !== null && by <= -8 && dens >= 10 && speed >= 500 && bt >= 10 && !!signal;
+    const strongWind = southwardWind || transverseWind;
     const globalStrongTrigger = kp >= 5 || hp30 >= 6;
     const extremeGlobal = kp >= 7 || hp30 >= 8 || (bz !== null && bz <= -10);
-    let activity;
-    if (signal) {
-      activity = `Magnetic disturbance at ${signal.feed.name} station ${signal.name} (${Math.round(signal.km)} km away, ΔX ${signal.value} nT, ${signal.age} min ago).`;
-      if (strongWind || globalStrongTrigger) activity += ' Solar wind or planetary indices also favor aurora.';
-    } else if (globalStrongTrigger || strongWind) {
-      activity = 'Solar wind or planetary indices indicate elevated activity.';
+    const windDrivers = [];
+    if (southwardWind) {
+      const duration = southwardMinutes(bzArr, bzSample);
+      windDrivers.push(`Bz ${bz} nT${duration >= 10 ? `, southward for ${duration} min` : ' southward'}`);
     }
+    if (transverseWind) windDrivers.push(`By ${by} nT`, `Density ${dens} p/cm³`);
+    if (strongWind && bt !== null) windDrivers.push(`Bt ${bt} nT`);
+    if (strongWind && speedSample) {
+      const rise = recentSpeedRise(speedArr, speedSample);
+      windDrivers.push(`Speed ${Math.round(speed)} km/s${rise > 0 ? ` (+${rise} km/s vs. ~2 h ago)` : ''}`);
+    }
+    const indices = [kp >= 5 ? `Kp ${kp}` : '', hp30 >= 6 ? `Hp30 ${hp30}` : ''].filter(Boolean);
+    const evidence = [
+      signal ? magneticEvidence(signal, peers, lat) : '',
+      windDrivers.length ? `<b>Solar wind</b> · ${windDrivers.join(' · ')}` : '',
+      indices.length ? `<b>Planetary indices</b> · ${indices.join(' · ')}` : '',
+    ].filter(Boolean);
 
-    const disturbed = stations.filter(s => s.active);
-    const maxDeviation = disturbed.reduce((m, s) => Math.max(m, Math.abs(s.value)), 0);
     let level = null;
     if (extremeGlobal) level = 'storm';
-    else if (signal && (strongWind || globalStrongTrigger || disturbed.length >= 2 || maxDeviation >= 100)) level = 'alert';
-    else if (activity) level = 'watch';
+    else if (signal && (strongWind || globalStrongTrigger || peers.length)) level = 'alert';
+    else if (evidence.length) level = 'watch';
     // Aurora is visible from nautical twilight on; daylight and civil twilight show no badge.
     const darkEnough = Number.isFinite(sunAltitude) && sunAltitude < -6;
     const shownLevel = darkEnough ? level : null;
 
-    let headline, mainMsg = '', extraTip = '';
+    let headline, visibilityNote = '';
     if (!Number.isFinite(sunAltitude)) {
       headline = 'Daylight conditions are unavailable for this location.';
     } else if (sunAltitude >= -0.833) {
       headline = 'The sky is too bright for aurora observations at this location.';
-      if (activity) mainMsg = activity + ' Check again after dark.';
+      if (evidence.length) visibilityNote = 'Check again after dark.';
     } else if (sunAltitude >= -18) {
       const phase = sunAltitude >= -6 ? 'Civil' : sunAltitude >= -12 ? 'Nautical' : 'Astronomical';
       headline = `${phase} twilight at this location.`;
-      mainMsg = `The Sun is ${Math.abs(sunAltitude).toFixed(1)}° below the horizon. Sky brightness can reduce aurora visibility.`;
-      if (activity) extraTip = activity;
+      visibilityNote = `${shownLevel ? `${phase} twilight. ` : ''}The Sun is ${Math.abs(sunAltitude).toFixed(1)}° below the horizon. Sky brightness can reduce aurora visibility.`;
     } else {
-      headline = shownLevel ? ALERT_LEVELS[shownLevel].headline : 'Aurora conditions at this location';
-      if (activity) {
-        mainMsg = (signal ? '<b>Regional aurora watch.</b> ' : '<b>Aurora possible.</b> ') + activity;
-      } else if (!stations.some(s => s.value !== null) || bz === null) {
-        mainMsg = 'Coverage is incomplete. A quiet local sky cannot be inferred from the available data.';
-      } else {
-        mainMsg = 'The available measurements do not currently meet the aurora thresholds.';
+      headline = 'Aurora conditions at this location';
+      if (!evidence.length) {
+        visibilityNote = !stations.some(s => s.value !== null) || bz === null
+          ? 'Coverage is incomplete. A quiet local sky cannot be inferred from the available data.'
+          : 'The available measurements do not currently meet the aurora thresholds.';
       }
     }
-    if (!Number.isFinite(sunAltitude) && activity) mainMsg = activity;
 
     let infoParts = [];
     if (weatherMsg) infoParts.push(weatherMsg);
     if (moonMsg) infoParts.push(moonMsg);
-    if (extraTip) infoParts.push(extraTip);
 
     let stationStatus = 'no measurement in the last 30 min';
     if (nearest.value !== null) stationStatus = `ΔX ${nearest.value} nT, ${nearest.age} min ago`;
@@ -463,25 +531,35 @@ if (headsUpBox) headsUpBox.innerHTML = headsUpHtml;
     const offline = [...new Set(stations.filter(s => s.offline).map(s => s.feed.name))];
     const networkInfo = fmi.length ? `FMI/IMAGE: ${freshFmi.length}/${fmi.length} stations reporting in the last 30 min${freshFmi.length ? `, ${freshFmi.filter(s => s.active).length} disturbed` : ''}. ` : '';
     const feedStatus = offline.length ? ` Latest update unavailable from ${offline.join(', ')}.` : '';
-    const nearestInfo = `${networkInfo}Nearest station: <b>${nearest.name}</b> (${Math.round(nearest.km)} km, ${stationStatus}).${feedStatus}`;
+    const distant = disturbed.find(s => !auroraVisible(s, lat, watchRadius));
+    const distantInfo = !signal && distant
+      ? ` Distant magnetic activity at ${distant.name} (${Math.round(distant.km)} km). Awaiting regional confirmation.` : '';
+    const nearestInfo = `${networkInfo}Nearest station: <b>${nearest.name}</b> (${Math.round(nearest.km)} km, ${stationStatus}).${feedStatus}${distantInfo}`;
 
     let alertBadge = '';
     let actionLine = '';
+    let alertStyle = '';
     if (shownLevel) {
       const cfg = ALERT_LEVELS[shownLevel];
+      headline = cfg.headline;
+      alertStyle = ` data-level="${shownLevel}" style="--aurora-accent:${cfg.color}"`;
       alertBadge = `<span class="aurora-level-badge" data-level="${shownLevel}" style="background:${cfg.color};color:${cfg.text}">${cfg.badge}</span>`;
       const cloudNow = weather?.cloudArr?.[0];
-      actionLine = `<div class="aurora-action" style="border-color:${cfg.color}">${actionAdvice(cloudNow)}</div>`;
+      const lowHorizon = !!signal && isPoleward(signal, lat) && signal.km > LOW_HORIZON_KM;
+      actionLine = `<div class="aurora-action">${actionAdvice(cloudNow, shownLevel, lowHorizon)}</div>`;
     }
     document.title = shownLevel ? `● ${ALERT_LEVELS[shownLevel].title} – ${BASE_TITLE}` : BASE_TITLE;
 
     const condAlert = document.getElementById('cond-alert');
     if (condAlert) {
       condAlert.innerHTML =
-        `<div style="position:relative">
-           <b>${headline}</b> ${alertBadge}<br>
-           ${actionLine}
-           <span style="font-size:0.7em">${mainMsg}</span>
+        `<div>
+           <div class="aurora-status"${alertStyle}>
+             <div class="aurora-status-title"><b>${headline}</b> ${alertBadge}</div>
+             ${actionLine}
+             ${evidence.map(text => `<div class="aurora-evidence">${text}</div>`).join('')}
+             ${visibilityNote ? `<div class="aurora-visibility">${visibilityNote}</div>` : ''}
+           </div>
            <div style="font-size:0.7em;color:#ccc;margin-top:0.4em">${nearestInfo}</div>
            ${infoParts.length ? "<br><span style='color:#fff7; font-size:0.7em'>" + infoParts.join(" ") + "</span>" : ""}
          </div>`;

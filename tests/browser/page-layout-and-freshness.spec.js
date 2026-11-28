@@ -334,10 +334,11 @@ test('narrow screens load solar image lists only when the solar tab opens, once'
   await startDashboard(page, 412);
   expect(lists).toEqual([]);
   await page.locator('.leftbar-btn[data-section="solar"]').click();
-  await expect.poll(() => lists.length).toBe(7);
+  await expect.poll(() => lists.length).toBe(6);
   await page.waitForTimeout(300);
-  expect(new Set(lists).size).toBe(7);
-  expect(lists).toHaveLength(7);
+  expect(new Set(lists).size).toBe(6);
+  expect(lists).toHaveLength(6);
+  await expect(page.locator('option[value="SDO_HMIIF_"]')).toHaveCount(0);
 });
 
 test('a missing chart library shows error codes in chart sections and the rest still loads', async ({ page }) => {
@@ -359,7 +360,7 @@ test('a missing chart library shows error codes in chart sections and the rest s
   await expect(page.locator('[data-card="mag-irf"] > .section-error')).toHaveCount(1);
   await expect(page.locator('#double-gauge-card > .section-error')).toHaveCount(1);
   // Sections that do not need charts started normally.
-  await expect.poll(() => requests.filter(p => p === '/images/list').length).toBe(7);
+  await expect.poll(() => requests.filter(p => p === '/images/list').length).toBe(6);
   await expect.poll(() => requests.includes('/api/allsky/latest')).toBe(true);
   await expect.poll(() => requests.includes('/api/coronal_holes')).toBe(true);
   await expect(page.locator('.section-error[data-code="E-SOLAR"]')).toHaveCount(0);
@@ -441,7 +442,7 @@ test('solar images refresh quietly once stale, without the loading placeholder',
   });
   await page.setViewportSize({ width: 1440, height: 900 });
   await page.goto('/?browser_test=1', { waitUntil: 'domcontentloaded' });
-  await expect.poll(() => lists.length).toBe(7);
+  await expect.poll(() => lists.length).toBe(6);
   await expect(page.locator('#solar-image-list .solar-image-thumb').first()).toBeVisible();
   await page.evaluate(() => {
     window.__placeholderSeen = false;
@@ -453,7 +454,7 @@ test('solar images refresh quietly once stale, without the loading placeholder',
   await page.clock.runFor(10 * 60_000);
   expect(lists).toEqual([]);
   await page.clock.runFor(6 * 60_000);
-  await expect.poll(() => lists.length).toBe(7);
+  await expect.poll(() => lists.length).toBe(6);
   expect(await page.evaluate(() => window.__placeholderSeen)).toBe(false);
 });
 

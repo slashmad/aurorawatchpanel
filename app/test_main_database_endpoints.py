@@ -26,7 +26,7 @@ class FixedDateTime(datetime):
 
 
 def relative_series_query(table, column):
-    return main._RELATIVE_SERIES_SQL.format(table=table, column=column)
+    return main._RELATIVE_SERIES_SQL.format(table=table, column=column, valid_sample=f"{column} IS NOT NULL")
 
 
 def relative_series_params(station, cutoff):

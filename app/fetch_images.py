@@ -66,10 +66,10 @@ LYCKEBOCAM_BACKFILL_MAX = int(os.getenv("LYCKEBOCAM_BACKFILL_MAX", "50"))
 SYNOPTIC_KEY = "Synoptic"
 SYNOPTIC_URL = "https://services.swpc.noaa.gov/images/synoptic-map.jpg"
 
-# Helioviewer sourceId för SDO AIA/HMI
+# Helioviewer sourceId för SDO/AIA
 AIA_SOURCES = {
     "94": 8, "131": 9, "171": 10, "193": 11, "211": 12, "304": 13,
-    "335": 14, "1600": 15, "1700": 16, "4500": 17,  # 4500 = HMI continuum
+    "335": 14, "1600": 15, "1700": 16,
 }
 
 # Kanaler (katalognamn/filprefix = nycklarna)
@@ -79,7 +79,6 @@ CHANNELS = {
     "SDO_193": {"wl": "193", "source": AIA_SOURCES["193"]},
     "SDO_211": {"wl": "211", "source": AIA_SOURCES["211"]},
     "SDO_304": {"wl": "304", "source": AIA_SOURCES["304"]},
-    "SDO_HMIIF": {"wl": "4500", "source": AIA_SOURCES["4500"]},
 }
 
 STATE_LOCK = threading.Lock()

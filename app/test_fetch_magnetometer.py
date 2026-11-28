@@ -44,6 +44,30 @@ class ParseKirIagaTests(unittest.TestCase):
         self.assertEqual([r["dt"] for r in rows], [datetime(2026, 11, 21, 9, 58), datetime(2026, 11, 21, 10, 0)])
 
 
+class FetchTopTests(unittest.TestCase):
+    def test_skips_iaga_fill_values_before_selecting_each_minute_peak(self):
+        text = """\
+2026-11-27 20:26:10.000 331 16930.92 100.0 48000.0
+2026-11-27 20:27:01.000 331 16931.40 88888.0 48000.0
+2026-11-27 20:27:02.000 331 99999.0 100.0 48000.0
+2026-11-27 20:27:59.000 331 16931.13 100.0 48000.0
+2026-11-27 20:28:01.000 331 -99999.0 99999.0 99999.0
+2026-11-27 20:28:02.000 331 88888.0 99999.0 99999.0
+"""
+        with (
+            mock.patch.object(fm, "datetime", wraps=datetime) as clock,
+            mock.patch.object(fm, "_get_last_timestamp", return_value=datetime(2026, 11, 27, 20, 29)),
+            mock.patch.object(fm, "fetch_text", return_value=text),
+        ):
+            clock.utcnow.return_value = datetime(2026, 11, 27, 20, 30)
+            rows = sorted(fm.fetch_top(), key=lambda row: row["dt"])
+        self.assertEqual([row["dt"] for row in rows], [
+            datetime(2026, 11, 27, 20, 26), datetime(2026, 11, 27, 20, 27),
+        ])
+        self.assertEqual(rows[1], {"station": "TOP", "dt": datetime(2026, 11, 27, 20, 27),
+                                   "kirx": 16931.4, "kiry": None, "kirz": 48000.0, "kirf": None})
+
+
 class LastTimestampTests(unittest.TestCase):
     def fake_db(self, row):
         cursor = mock.MagicMock()

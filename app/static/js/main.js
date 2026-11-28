@@ -15,6 +15,7 @@ import { updateAuroraForecasts } from './aurora_forecast.js';
 import { setupImages, setupOverlayClassic } from './images.js';
 import * as EnlilMulti from './enlil-multi.js';
 import { drawAzimuthMap } from './azimuth_map.js';
+import { setLightningTrackerActive } from './lightning_tracker.js';
 import { drawAstroMasterGraph } from './skyfield_graph.js';
 import { updateCoronalHoleCard } from './coronal_hole.js';
 import { updateSunspotCard } from './sunspot.js';
@@ -250,14 +251,6 @@ const solarImageTypes = [
       This filter highlights plasma at about 0.6 million Kelvin and beautifully traces the Sun's magnetic field lines as bright loops.
       Ideal for seeing the large magnetic arches and the structure of 'quiet' coronal areas—useful for tracking subtle changes before solar eruptions.
       <br><span class='tooltip-source'><b>Data source:</b> NASA SDO/AIA, updated in near real-time.</span>`
-  },
-  {
-    label: "SDO/AIA HMIIF", id: "sdohmiif", type: "sdo",
-    info: `<b>SDO/HMIIF: White-light intensitygram of the Sun.</b><br>
-      This image shows the Sun as it would appear in visible light, much like through a solar telescope.
-      Dark spots (sunspots) are regions of intense magnetic activity and lower temperature—prime sites for solar flares and eruptions.
-      Tracking sunspots helps forecast solar storms and aurora chances on Earth.
-      <br><span class='tooltip-source'><b>Data source:</b> NASA SDO/HMI instrument, updated in near real-time.</span>`
   },
   {
     label: "CCOR1", id: "ccor1", type: "enlil",
@@ -960,7 +953,6 @@ window.showSolarImagesInline = async function () {
     { label: "SDO/AIA 304", id: "sdo304", type: "sdo" },
     { label: "SDO/AIA 131", id: "sdo131", type: "sdo" },
     { label: "SDO/AIA 171", id: "sdo171", type: "sdo" },
-    { label: "SDO/AIA HMIIF", id: "sdohmiif", type: "sdo" },
     { label: "Synoptic Map", id: "synoptic", type: "sdo" },
     { label: "WSA-ENLIL", id: "enlil", type: "enlil" },
     { label: "HUXt Forecast", id: "huxt", type: "huxt" },
@@ -1225,6 +1217,7 @@ function setupPanelNavigation() {
     } else {
       setActiveTabPanel(section, refresh);
     }
+    setLightningTrackerActive(section === 'radar-lightning');
   }
 
   btns.forEach(btn => btn.addEventListener('click', () => setActive(btn.dataset.section)));

@@ -4,6 +4,7 @@ import os
 import re
 import tempfile
 import unittest
+from datetime import datetime
 from pathlib import Path
 from unittest.mock import patch
 
@@ -69,7 +70,6 @@ class ImagesListTests(unittest.TestCase):
             "SDO/AIA 193": "SDO_193",
             "SDO/AIA 211": "SDO_211",
             "SDO/AIA 304": "SDO_304",
-            "SDO/AIA HMIIF": "SDO_HMIIF",
             "Synoptic Map": "Synoptic",
         }
 
@@ -85,14 +85,16 @@ class ImagesListTests(unittest.TestCase):
                     "has_more": False,
                 })
 
-    def test_unknown_label_preserves_empty_response_metadata(self):
-        result = self.list_images("Unknown", limit=7)
+    def test_unsupported_labels_preserve_empty_response_metadata(self):
+        self.create_images("SDO_HMIIF", 1)
 
-        self.assertEqual(result, {
-            "files": [],
-            "limit": 7,
-            "has_more": False,
-        })
+        for label in ("Unknown", "SDO/AIA HMIIF"):
+            with self.subTest(label=label):
+                self.assertEqual(self.list_images(label, limit=7), {
+                    "files": [],
+                    "limit": 7,
+                    "has_more": False,
+                })
 
 
 class NoaaAnimationListEndpointTests(unittest.TestCase):
@@ -330,8 +332,57 @@ class AllskyLatestEndpointTests(unittest.TestCase):
         self.assertEqual(result, expected)
         self.assertEqual(
             main._ALLSKY_CACHE_BY_CAM["tavelsjo"],
-            {"ts": 200.0, "data": expected},
+            {"ts": 200.0, "data": expected, "selection": ("20260804", False)},
         )
+
+    def test_tavelsjo_selects_the_camera_day_before_utc_midnight(self):
+        camera = {**main.ALLSKY_CAMERAS["tavelsjo"], "root": str(self.local_root)}
+        for utc, previous, today in (
+            ("2026-11-27T23:42:00+00:00", "20261127", "20261128"),
+            ("2026-08-03T22:20:00+00:00", "20260803", "20260804"),
+        ):
+            with self.subTest(utc=utc):
+                for day, time in ((previous, "234904"), (today, "000403")):
+                    folder = main._allsky_local_day_dir(self.local_root, day)
+                    folder.mkdir(parents=True)
+                    (folder / f"Lyckebo_{day}T{time}Z.jpg").touch()
+
+                now = datetime.fromisoformat(utc).timestamp()
+                with (
+                    patch.dict(main.ALLSKY_CAMERAS, {"tavelsjo": camera}),
+                    patch.object(main.time, "time", return_value=now),
+                ):
+                    self.assertEqual(self.call_endpoint(cam="tavelsjo", date=previous)["date"], previous)
+                    latest = self.call_endpoint(cam="tavelsjo")
+                    self.assertEqual((latest["date"], latest["captured"]), (today, "00:04:03"))
+                    self.assertEqual(self.call_endpoint(cam="tavelsjo", date=previous)["date"], previous)
+
+    def test_tavelsjo_keeps_the_previous_image_until_the_first_local_day_frame(self):
+        previous, today = "20261127", "20261128"
+        camera = {**main.ALLSKY_CAMERAS["tavelsjo"], "root": str(self.local_root)}
+        folder = main._allsky_local_day_dir(self.local_root, previous)
+        folder.mkdir(parents=True)
+        (folder / f"Lyckebo_{previous}T234904Z.jpg").touch()
+        now = datetime.fromisoformat("2026-11-27T23:02:00+00:00").timestamp()
+        with (
+            patch.dict(main.ALLSKY_CAMERAS, {"tavelsjo": camera}),
+            patch.object(main.time, "time", return_value=now),
+        ):
+            self.assertEqual(self.call_endpoint(cam="tavelsjo")["date"], previous)
+            self.assertEqual(self.call_endpoint(cam="tavelsjo", date=today),
+                             {"error": f"No local AllSky folder for {today}"})
+
+        folder = main._allsky_local_day_dir(self.local_root, today)
+        folder.mkdir(parents=True)
+        (folder / f"Lyckebo_{today}T000403Z.jpg").touch()
+        with (
+            patch.dict(main.ALLSKY_CAMERAS, {"tavelsjo": camera}),
+            patch.object(main.time, "time", return_value=now + 180),
+            patch.dict(main._ALLSKY_THUMBS_CACHE_BY_CAM, {}, clear=True),
+        ):
+            thumbnails = main.allsky_thumbnails(cam="tavelsjo")
+            self.assertEqual(thumbnails["date"], today)
+            self.assertEqual(thumbnails["items"][0]["captured"], "00:04:03")
 
     def test_tavelsjo_missing_folder_and_empty_folder_errors_are_not_cached(self):
         camera = {

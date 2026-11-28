@@ -1,14 +1,14 @@
 # Aurora Watch Panel – navigationsikoner
 
-Förslag 1, 2026-11-21. Nio nyritade symboler, anpassade för sajtens mörka gränssnitt.
+Symboler för sajtens mörka gränssnitt. Den första uppsättningen togs fram 2026-11-21.
 
 ## Innehåll
 
-- `svg/aurora/`: nio transparenta SVG-ikoner med ljus kontur och cyan accent. Rekommenderad normalvy.
-- `svg/mono/`: samma nio symboler i ljust enfärgat utförande, utan de breda tonade fyllningarna.
-- `svg/active/`: nio mörka SVG-ikoner för en cyan knappbakgrund. Själva filerna har transparent bakgrund.
+- `svg/aurora/` innehåller transparenta SVG-ikoner med ljus kontur och cyan accent för normalvyn.
+- `svg/mono/` innehåller samma symboler i ljust enfärgat utförande.
+- `svg/active/` innehåller mörka SVG-ikoner för en cyan knappbakgrund.
 - `png-256/`: nio transparenta PNG-exporter, 256 × 256 px, i tvåtonsutförande.
-- `aurora-symbols.svg`: nio SVG-symboler för inline-användning med `currentColor` och CSS-variabeln `--aurora-icon-accent`.
+- `aurora-symbols.svg` samlar inline-symboler med `currentColor` och CSS-variabeln `--aurora-icon-accent`.
 - `aurora-icons.css`: färg- och storleksregler för sajtens befintliga `.leftbar-btn`.
 - `icon-map.json`: filnamn, svenska och engelska etiketter samt befintliga `data-section`-värden.
 - `aurora-icons-aurora-preview.png` och `aurora-icons-mono-preview.png`: förhandsvisningar. Motsvarande SVG-versioner finns också.
@@ -32,6 +32,8 @@ Ingen bakgrund, skugga eller knappform är inbakad i de separata ikonerna. De ä
 | `07-magnetometer.svg` | Magnetometrar | `magnetometer` | `aurora-magnetometer` |
 | `08-solar-images.svg` | Solbilder | `solar` | `aurora-solar-images` |
 | `09-noaa-forecast.svg` | NOAA-prognoser | `noaa` | `aurora-noaa-forecast` |
+
+`10-radar-lightning.svg` finns för den planerade radar- och blixtfliken. Symbol-ID är `aurora-radar-lightning` och flikens planerade `data-section` är `radar-lightning`.
 
 Funktionskopplingen bygger på projektets publicerade `app/static/index.html`, `app/static/js/main.js`, `app/static/js/azimuth_map.js` och `app/static/js/skyfield_graph.js` i `slashmad/aurorawatchpanel`. Vilken commit som är driftsatt har inte verifierats.
 
@@ -80,4 +82,4 @@ Prognossymbolen beskriver funktionens innehåll. Den är ingen NOAA-logotyp; NOA
 
 ## Granskning
 
-Samtliga 27 separata SVG-filer har samma koordinatsystem och transparent bakgrund. Symbolernas avgränsning, läsbarhet vid 24/32 px samt ljusa och mörka tillstånd har kontrollerats. Förhandsvisningarna visar föreslaget utseende. Ikonerna är ännu inte inlagda eller funktionstestade på den publicerade webbplatsen.
+De separata SVG-filerna har samma koordinatsystem och transparent bakgrund. Symbolernas avgränsning och läsbarhet vid 24 och 32 px har kontrollerats. Förhandsvisningarna visar den ursprungliga uppsättningen.

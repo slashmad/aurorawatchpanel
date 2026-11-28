@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="32" height="32" viewBox="0 0 32 32" fill="none" role="img" aria-labelledby="title">
+  <title id="title">Radar &amp; Lightning</title>
+  <g stroke="#DCEAF3" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M24.2 7.2a12 12 0 1 0 3.3 12.2M11 10.8a7.2 7.2 0 0 0 0 10.4"/>
+    <path d="m18 7-6.5 10H17l-2 7 8.5-10H18Z"/>
+  </g>
+</svg>

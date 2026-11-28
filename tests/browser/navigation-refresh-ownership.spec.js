@@ -7,7 +7,6 @@ const expectedImageLabels = [
   'SDO/AIA 193',
   'SDO/AIA 211',
   'SDO/AIA 304',
-  'SDO/AIA HMIIF',
   'Synoptic Map',
 ];
 
