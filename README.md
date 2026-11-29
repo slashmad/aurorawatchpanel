@@ -142,6 +142,26 @@ Important values include:
 
 Use `docker-compose.override.yml` for machine-specific mounts or service overrides. It is ignored by Git.
 
+### Coronal hole analysis
+
+`fetch_images` analyses a new SDO/AIA 211 frame every `CH_INTERVAL_MINUTES` (default 10; `CH_ENABLE=0` turns it off) and reads coronal hole numbers from each new SWPC synoptic map. The tables are created automatically. SDO/HMI magnetograms are cached in `app/data/hmi` (about 1 MB per analysed hour) and are not deleted automatically. SDO backfills run in a background thread and never pause the realtime fetch.
+
+Run the tools inside the container (prefix with `sudo` if your user is not in the `docker` group):
+
+```bash
+# Analyse the newest AIA 211 frame now
+docker compose exec fetch_images python detect_coronal_hole.py --latest
+# Rebuild history from local AIA 211 files, one frame per hour (--no-hmi skips the HMI downloads)
+docker compose exec fetch_images python detect_coronal_hole.py --backfill --since 2026-11-01 --every 60
+# Read SWPC numbers from stored synoptic maps
+docker compose exec fetch_images python coronal_hole_swpc.py ingest-dir --since 2026-11-01
+# List tracked holes, then set an SWPC number from a hand-drawn map by hand
+docker compose exec fetch_images python coronal_hole_swpc.py tracks --days 5
+docker compose exec fetch_images python coronal_hole_swpc.py link --track 123 --number 14 --polarity +
+```
+
+SWPC publishes its synoptic map only as a drawing. Machine-filled maps are read with tesseract; hand-drawn maps cannot be read reliably, so their numbers are entered with `link`. Each number records whether it came from the map or by hand. Polarity and field values always come from SDO/HMI. Detection thresholds and the 2–4 day delay of the high-speed stream are heuristics.
+
 ## Repository data policy
 
 The repository contains source code and small static UI assets only. The following stay local and must not be committed:
