@@ -37,7 +37,7 @@ CARRINGTON_SYNODIC_DAYS = 27.2753
 HSS_DELAY_DAYS = (2.0, 4.0)
 WORK_SIZE = 1024
 MU_MIN = 0.3                 # deprojection cap and analysis limit (about 72.5 deg from centre)
-ANALYSIS_RADIUS = 0.95       # fraction of the disk radius used for detection
+ANALYSIS_RADIUS = 0.98       # fraction of the disk radius used for detection (SWPC draws holes to the limb)
 SEED_RATIO = 0.38            # seed threshold relative to the corrected disk median
 GROW_RATIO = 0.52            # growth threshold relative to the corrected disk median
 MAX_REGION_RATIO = 0.40      # a region's mean corrected intensity must stay below this ratio
@@ -46,6 +46,8 @@ AIA_ARCSEC_PER_PX = 0.6      # Helioviewer serves full-disk AIA frames at the le
 AIA_FULL_WIDTH = 4096
 EUV_LIMB_PEAK_RATIO = 1.0136 # limb-brightening peak radius / photospheric radius (measured on AIA 211)
 MIN_AREA_FRACTION = 0.0015   # minimum region area as a fraction of the solar hemisphere
+CLOSE_KERNEL = 5             # px at WORK_SIZE: fills small gaps inside a hole
+LINK_KERNEL = 15             # px at WORK_SIZE (~25 Mm): dark areas this close count as one hole, as SWPC draws them
 CM_SLICE_DEG = 7.5           # half-width of the central-meridian slice
 GEOEFFECTIVE_LAT_DEG = 35.0
 
@@ -286,6 +288,17 @@ def limb_profile_correction(gray: np.ndarray, coords: dict) -> np.ndarray:
     return g * np.power(np.maximum(mu, MU_MIN), k)
 
 
+def _components(lab: np.ndarray, n: int):
+    """Flat pixel indices of each labelled component 1..n-1 (one sort, no per-label scans)."""
+    flat = lab.ravel()
+    order = np.argsort(flat, kind="stable")
+    bounds = np.searchsorted(flat[order], np.arange(n + 1))
+    for i in range(1, n):
+        idx = order[bounds[i]:bounds[i + 1]]
+        if idx.size:
+            yield idx
+
+
 def detect(image: np.ndarray, timestamp: datetime, *, seed_ratio: float = SEED_RATIO,
            grow_ratio: float = GROW_RATIO, min_area_frac: float = MIN_AREA_FRACTION,
            max_region_ratio: float = MAX_REGION_RATIO, ephemeris: dict | None = None,
@@ -313,7 +326,7 @@ def detect(image: np.ndarray, timestamp: datetime, *, seed_ratio: float = SEED_R
                          coords=coords, quality="dark")
 
     grow = ((corrected < grow_t) & analysis).astype(np.uint8)
-    grow = cv2.morphologyEx(grow, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5)))
+    grow = cv2.morphologyEx(grow, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (CLOSE_KERNEL, CLOSE_KERNEL)))
     grow = cv2.morphologyEx(grow, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5)))
     grow &= analysis.astype(np.uint8)
     seeds = (corrected < seed_t) & analysis
@@ -323,25 +336,35 @@ def detect(image: np.ndarray, timestamp: datetime, *, seed_ratio: float = SEED_R
     weight = np.where(analysis, 1.0 / mu, 0.0)
     r2 = disk.r * disk.r
     hemisphere_px = 2.0 * math.pi * r2
-
-    final = np.zeros_like(lab, dtype=np.int32)
-    regions: list[Region] = []
-    lab_flat = lab.ravel()
-    order = np.argsort(lab_flat, kind="stable")
-    bounds = np.searchsorted(lab_flat[order], np.arange(n + 1))
     seeds_flat = seeds.ravel()
     weight_flat = weight.ravel()
-    for i in range(1, n):
-        idx = order[bounds[i]:bounds[i + 1]]
-        if idx.size == 0 or not seeds_flat[idx].any():
+    corrected_flat = corrected.ravel()
+
+    # 1) Keep dark areas that qualify on their own: seeded, large enough, dark enough on average.
+    valid = np.zeros(gray.shape, np.uint8)
+    for idx in _components(lab, n):
+        if not seeds_flat[idx].any():
             continue
+        if float(weight_flat[idx].sum()) / hemisphere_px < min_area_frac:
+            continue
+        if median and float(corrected_flat[idx].mean() / median) > max_region_ratio:
+            continue
+        valid.ravel()[idx] = 1
+    # 2) Qualifying areas within LINK_KERNEL of each other form one hole (as SWPC draws them).
+    #    Rejected dim specks are never pulled in.
+    if LINK_KERNEL > 1:
+        linked = cv2.dilate(valid, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (LINK_KERNEL, LINK_KERNEL)))
+        n, lab = cv2.connectedComponents(linked, connectivity=8)
+        lab = np.where(valid > 0, lab, 0)
+    else:
+        n, lab = cv2.connectedComponents(valid, connectivity=8)
+
+    final = np.zeros(gray.shape, dtype=np.int32)
+    regions: list[Region] = []
+    for idx in _components(lab, n):
         wsum = float(weight_flat[idx].sum())
         area_frac = wsum / hemisphere_px
-        if area_frac < min_area_frac:
-            continue
-        ratio = float(corrected.ravel()[idx].mean() / median) if median else 1.0
-        if ratio > max_region_ratio:
-            continue
+        ratio = float(corrected_flat[idx].mean() / median) if median else 1.0
         label = len(regions) + 1
         final.ravel()[idx] = label
         wts = weight_flat[idx]

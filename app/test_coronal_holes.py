@@ -79,6 +79,19 @@ class DetectionTest(unittest.TestCase):
         self.assertLess(abs((big.cm_passage - self.when).total_seconds()), 3 * 3600)
         self.assertEqual(big.hss_start - big.cm_passage, timedelta(days=2))
 
+    def test_nearby_fragments_join_but_dim_specks_do_not(self):
+        img, r = synthetic_disk(holes=[(-0.30, 0.0, 0.08), (-0.30, -0.19, 0.08), (0.45, 0.30, 0.08)])
+        c = 511.5
+        # A dim patch (about 0.55 of the disk level) right next to the eastern pair stays out.
+        cv2.circle(img, (int(c - 0.30 * r), int(c + 0.35 * r)), int(0.05 * r), 66, -1)
+        det = chd.detect(img, self.when, use_ephemeris_radius=False)
+        self.assertEqual(len(det.regions), 2)
+        pair = max(det.regions, key=lambda reg: reg.area_frac)
+        self.assertLess(pair.lon_deg, 0)
+        self.assertGreater(det.regions[1].lon_deg, 0)
+        dim_y = int(c + 0.35 * r)
+        self.assertEqual(int(det.labels[dim_y, int(c - 0.30 * r)]), 0)
+
     def test_quiet_disk_has_no_regions_and_dark_frame_is_flagged(self):
         img, _ = synthetic_disk()
         self.assertEqual(chd.detect(img, self.when, use_ephemeris_radius=False).regions, [])
