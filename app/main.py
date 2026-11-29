@@ -660,8 +660,8 @@ def _iso_z(dt: datetime) -> str:
 
 
 def _dt_from_sdo_thumb_name(filename: str) -> datetime | None:
-    # Ex: SDO_193_20260111T000005Z_thumb.jpg (Z optional)
-    m = re.match(r"^SDO_193_(\d{8})T(\d{6})(Z)?_thumb\.jpg$", filename)
+    # Ex: SDO_193_20260111T000005Z_thumb.jpg (Z optional) or SDO_211_20261128T013222Z_ch.jpg
+    m = re.match(r"^SDO_(?:193|211)_(\d{8})T(\d{6})(Z)?_(?:thumb|ch)\.jpg$", filename)
     if not m:
         return None
     ymd = m.group(1)
@@ -879,6 +879,20 @@ def replay_day(
     # Keep chronological order
     sdo_items.sort(key=lambda x: x["time"])
 
+    # --- SDO 211: coronal hole overlays from the 211 analysis (preferred when present)
+    sdo211_items = []
+    day_dir_211 = holes_root / "211" / yyyymmdd[:4] / yyyymmdd[4:6] / yyyymmdd[6:8]
+    if day_dir_211.exists():
+        for p in sorted(day_dir_211.glob(f"SDO_211_{yyyymmdd}T*_ch.jpg")):
+            dt = _dt_from_sdo_thumb_name(p.name)
+            if not dt:
+                continue
+            sdo211_items.append({
+                "time": _iso_z(dt),
+                "url": f"/data/{p.relative_to(DATA_DIR).as_posix()}",
+                "filename": p.name,
+            })
+
     # The replay day is UTC. Camera filenames and folders use Swedish local time.
     allsky_items = []
     camera_tz = pytz.timezone("Europe/Stockholm")
@@ -906,6 +920,7 @@ def replay_day(
         "kp": kp,
         "hp": hp,
         "sdo_193": sdo_items,
+        "sdo_211": sdo211_items,
         "allsky": allsky_items,
     }
 

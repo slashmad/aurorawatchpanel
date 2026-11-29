@@ -362,7 +362,7 @@ test('a missing chart library shows error codes in chart sections and the rest s
   // Sections that do not need charts started normally.
   await expect.poll(() => requests.filter(p => p === '/images/list').length).toBe(6);
   await expect.poll(() => requests.includes('/api/allsky/latest')).toBe(true);
-  await expect.poll(() => requests.includes('/api/coronal_holes')).toBe(true);
+  await expect.poll(() => requests.includes('/api/coronal_holes/latest')).toBe(true);
   await expect(page.locator('.section-error[data-code="E-SOLAR"]')).toHaveCount(0);
 });
 

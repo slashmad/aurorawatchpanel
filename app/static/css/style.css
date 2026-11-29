@@ -2000,6 +2000,33 @@ span:hover > .rt-tooltip {
   box-shadow: 0 2px 14px #111a;
 }
 
+/* AIA 211 coronal hole card */
+#coronal-hole-card .ch-image-box { position: relative; width: 94%; max-width: 560px; margin: 0.6em auto 0; }
+#coronal-hole-card .ch-image-box img { display: block; width: 100%; height: auto; border-radius: 0.3em; }
+#coronal-hole-card .ch-marker {
+  position: absolute; transform: translate(-50%, -50%); pointer-events: none;
+  font-size: 0.72em; font-weight: 700; color: #fff; padding: 0 0.35em; border-radius: 0.6em;
+  background: rgba(0, 0, 0, 0.55); border: 1px solid #9ca3af; white-space: nowrap;
+}
+#coronal-hole-card .ch-marker-pos { border-color: #f87171; }
+#coronal-hole-card .ch-marker-neg { border-color: #60a5fa; }
+#coronal-hole-card .ch-meta { font-size: 0.92em; margin-top: 0.55em; color: #d4eeff; }
+#coronal-hole-card .ch-meta.is-stale { color: #fbbf24; }
+#coronal-hole-card .ch-warn { color: #fbbf24; font-size: 0.86em; margin-top: 0.3em; }
+#coronal-hole-card .ch-summary { font-size: 0.88em; color: #88e0d0; margin-top: 0.3em; }
+#coronal-hole-card .ch-regions { list-style: none; padding: 0; margin: 0.6em auto 0; max-width: 560px; text-align: left; }
+#coronal-hole-card .ch-region { border-top: 1px solid #1f3b52; padding: 0.4em 0.2em; font-size: 0.86em; line-height: 1.45; }
+#coronal-hole-card .ch-region-head { display: flex; flex-wrap: wrap; gap: 0.4em; align-items: center; }
+#coronal-hole-card .ch-pol { font-weight: 700; padding: 0 0.4em; border-radius: 0.5em; }
+#coronal-hole-card .ch-pol-pos { background: #7f1d1d; color: #fecaca; }
+#coronal-hole-card .ch-pol-neg { background: #1e3a8a; color: #bfdbfe; }
+#coronal-hole-card .ch-pol-mixed { background: #374151; color: #d1d5db; font-weight: 400; }
+#coronal-hole-card .ch-src, #coronal-hole-card .ch-flag { font-size: 0.78em; opacity: 0.8; border: 1px solid #4b6478; border-radius: 0.5em; padding: 0 0.35em; }
+#coronal-hole-card .ch-rel { opacity: 0.7; }
+#coronal-hole-card .ch-foot { font-size: 0.76em; opacity: 0.7; margin-top: 0.6em; }
+#coronal-hole-card .ch-foot a { color: #93c5fd; }
+#coronal-hole-card .ch-empty, #coronal-hole-card .ch-loading { color: #ccc; margin: 1em 0 0; }
+
 #coronal-hole-controls {
   margin-top: 0.6em;
   display: flex;

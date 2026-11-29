@@ -32,7 +32,7 @@ The project is created and maintained by [slashmad](https://github.com/slashmad)
 - Sunrise, sunset, twilight, moon phase, astronomical objects, and ISS data
 - NOAA/SWPC aurora oval, solar events, sunspots, ENLIL, LASCO, and CCOR imagery
 - NASA/Helioviewer SDO imagery and local timelapse generation
-- Coronal-hole detection and historical browsing
+- Coronal-hole analysis on SDO/AIA 211: deprojected area, SDO/HMI polarity and mean field, central-meridian passage, expected high-speed-stream window, tracking across rotations, SWPC coronal-hole numbers, and a recurrence calendar
 - Local and remote all-sky camera views
 - Day replay combining imagery and time-series observations
 
@@ -58,6 +58,7 @@ The application integrates public services and products from organizations inclu
 
 - NOAA Space Weather Prediction Center
 - NASA/Helioviewer
+- Stanford JSOC (SDO/HMI near-real-time magnetograms)
 - Swedish Institute of Space Physics (IRF)
 - Finnish Meteorological Institute (FMI)
 - Swedish Meteorological and Hydrological Institute (SMHI)

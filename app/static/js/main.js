@@ -1998,7 +1998,11 @@ async function replayLoadDay(dateStr, station) {
     .sort((a, b) => a.t - b.t);
   replayState.hp30 = hp.filter(r => r.hp30 != null).map(r => ({ t: r.t, hp30: r.hp30 }));
 
-  replayState.sdo = (man.sdo_193 || [])
+  // Prefer the AIA 211 coronal hole overlays; older days only have AIA 193 thumbnails.
+  const sdoFrames = (man.sdo_211 && man.sdo_211.length) ? man.sdo_211 : (man.sdo_193 || []);
+  const sdoTitle = document.getElementById("replay-sdo-title");
+  if (sdoTitle) sdoTitle.textContent = sdoFrames === man.sdo_211 ? "SDO 211 coronal holes" : "SDO 193";
+  replayState.sdo = sdoFrames
     .map(r => ({ t: toEpochMsUtc(r.time), url: r.url }))
     .filter(r => r.t != null)
     .sort((a, b) => a.t - b.t);

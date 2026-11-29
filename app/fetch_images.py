@@ -16,11 +16,12 @@ from urllib.parse import urljoin, urlparse
 import requests
 from PIL import Image
 
+from image_labels import draw_label, label_text
+
 # ------------------------------------------------------------
 # Konfiguration
 # ------------------------------------------------------------
-IMAGE_ROOT = Path("/app/data/images")
-IMAGE_ROOT.mkdir(parents=True, exist_ok=True)
+IMAGE_ROOT = Path(os.getenv("AURORA_IMAGE_ROOT", "/app/data/images"))
 
 STATE_PATH = IMAGE_ROOT / ".sdo_hv_state.json"
 
@@ -84,6 +85,24 @@ CHANNELS = {
 STATE_LOCK = threading.Lock()
 _TLS = threading.local()
 
+# Coronal hole analysis of new SDO_211 frames (see detect_coronal_hole.py)
+CH_ENABLE = os.getenv("CH_ENABLE", "1") == "1"
+CH_INTERVAL_MINUTES = float(os.getenv("CH_INTERVAL_MINUTES", "10"))
+CH_TIMEOUT_SECONDS = int(os.getenv("CH_TIMEOUT_SECONDS", "300"))
+
+# Background work: one analysis worker and one backfill worker, so neither ever
+# blocks the realtime poll loop.
+ANALYSIS_POOL = ThreadPoolExecutor(max_workers=1, thread_name_prefix="analysis")
+BACKFILL_POOL = ThreadPoolExecutor(max_workers=1, thread_name_prefix="backfill")
+_ANALYSIS_BUSY = threading.Event()
+_BACKFILL_FUTURE = None
+_LAST_CH_RUN: datetime | None = None
+
+# Per-channel memory so a save never has to list the (very large) image folders.
+_LAST_SOURCE_HASH: dict[str, str] = {}
+_LAST_THUMB: dict[str, Path] = {}
+_THUMBS_SWEPT: set[str] = set()
+
 def get_session() -> requests.Session:
     """
     requests.Session per tråd (requests.Session är inte garanterat trådsäker).
@@ -119,8 +138,10 @@ def load_state() -> dict:
 
 
 def save_state(state: dict):
+    with STATE_LOCK:
+        text = json.dumps(state, ensure_ascii=False, indent=2)
     tmp = STATE_PATH.with_suffix(".tmp")
-    tmp.write_text(json.dumps(state, ensure_ascii=False, indent=2), encoding="utf-8")
+    tmp.write_text(text, encoding="utf-8")
     tmp.replace(STATE_PATH)
 
 
@@ -128,12 +149,11 @@ def file_hash(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
-def bytes_png_to_jpeg_bytes(png_bytes: bytes, quality=90) -> bytes:
+def bytes_png_to_jpeg_bytes(png_bytes: bytes, quality=90, label: str | None = None) -> bytes:
     im = Image.open(BytesIO(png_bytes))
-    if im.mode in ("RGBA", "LA", "P"):
-        im = im.convert("RGB")
-    else:
-        im = im.convert("RGB")
+    im = im.convert("RGB")
+    if label:
+        draw_label(im, label)
     bio = BytesIO()
     im.save(bio, format="JPEG", quality=quality, optimize=True, progressive=True)
     return bio.getvalue()
@@ -263,127 +283,219 @@ def hv_download_image_png(jp2_id: int, image_scale: float) -> bytes:
 # ------------------------------------------------------------
 # Sparning
 # ------------------------------------------------------------
-def save_jpeg_and_thumb(key: str, jp2_id: int, actual_date: str, png_bytes: bytes) -> bool:
+def image_path(key: str, actual_date: str) -> Path:
+    return IMAGE_ROOT / key / f"{key}_{normalize_hv_date_string(actual_date)}.jpg"
+
+
+def channel_label(key: str, actual_date: str) -> str | None:
+    info = CHANNELS.get(key)
+    if not info:
+        return None
+    ts = datetime.strptime(normalize_hv_date_string(actual_date), "%Y%m%dT%H%M%SZ").replace(tzinfo=timezone.utc)
+    return label_text(f"SDO/AIA {info['wl']}", ts)
+
+
+def _replace_channel_thumb(key: str, category_dir: Path, thumb_path: Path) -> None:
+    """Keep only the newest channel thumbnail without listing the whole folder on every save."""
+    previous = _LAST_THUMB.get(key)
+    _LAST_THUMB[key] = thumb_path
+    if previous and previous != thumb_path:
+        try:
+            previous.unlink()
+        except OSError:
+            pass
+    if key not in _THUMBS_SWEPT:
+        _THUMBS_SWEPT.add(key)
+        with os.scandir(category_dir) as it:
+            for entry in it:
+                if entry.name.endswith("_thumb.jpg") and entry.name != thumb_path.name:
+                    try:
+                        os.unlink(entry.path)
+                    except OSError:
+                        pass
+
+
+def save_jpeg_and_thumb(key: str, jp2_id: int, actual_date: str, png_bytes: bytes, realtime: bool = False) -> bool:
     category_dir = IMAGE_ROOT / key
     category_dir.mkdir(parents=True, exist_ok=True)
-
-    jpeg_bytes = bytes_png_to_jpeg_bytes(png_bytes, quality=90)
-    ts_compact = normalize_hv_date_string(actual_date)
-    fname = f"{key}_{ts_compact}.jpg"
-    out_path = category_dir / fname
-
+    out_path = image_path(key, actual_date)
     if out_path.exists():
         return False
 
-    latest_existing = sorted(
-        [p for p in category_dir.glob(f"{key}_*.jpg") if "_thumb" not in p.name],
-        reverse=True,
-    )
-    if latest_existing:
-        try:
-            if file_hash(jpeg_bytes) == file_hash(latest_existing[0].read_bytes()):
-                return False
-        except Exception:
-            pass
+    # Helioviewer can return the previous frame under a new id; skip identical source bytes.
+    src_hash = file_hash(png_bytes)
+    with STATE_LOCK:
+        if _LAST_SOURCE_HASH.get(key) == src_hash:
+            return False
+        _LAST_SOURCE_HASH[key] = src_hash
 
-    out_path.write_bytes(jpeg_bytes)
+    jpeg_bytes = bytes_png_to_jpeg_bytes(png_bytes, quality=90, label=channel_label(key, actual_date))
+    tmp = out_path.with_name(out_path.name + ".part")
+    tmp.write_bytes(jpeg_bytes)
+    tmp.replace(out_path)
 
-    if key == "SDO_193":
-        try:
-            subprocess.run(["python3", "detect_coronal_hole.py"], check=True)
-            log("Coronal hole detection script executed")
-        except Exception as e:
-            log(f"Coronal hole detection script error: {e}")
-
-    # Skapa thumbnail till kanalbilder
-    thumb_path = category_dir / f"{key}_{ts_compact}_thumb.jpg"
+    thumb_path = category_dir / f"{out_path.stem}_thumb.jpg"
     create_thumbnail(out_path, thumb_path)
-    for f in category_dir.glob(f"{key}_*_thumb.jpg"):
-        if f != thumb_path:
-            try:
-                f.unlink()
-            except Exception:
-                pass
+    _replace_channel_thumb(key, category_dir, thumb_path)
 
-    log(f"{key}: sparade {fname}")
+    if key == "SDO_211" and realtime:
+        schedule_coronal_hole_analysis(out_path)
+
+    log(f"{key}: sparade {out_path.name}")
     return True
 
 
 # ------------------------------------------------------------
-# Backfill-funktioner
+# Background analysis (coronal holes, SWPC synoptic map)
 # ------------------------------------------------------------
-def backfill_recent(key: str, source_id: int, minutes: int) -> int:
-    """
-    Backfilla senaste 'minutes' minuterna i 1-minuterssteg (unika jp2_id).
-    Returnerar antal sparade filer.
-    """
-    now = datetime.now(timezone.utc)
-    start = now - timedelta(minutes=minutes)
-    seen_ids, saved = set(), 0
-    t = start
-    while t <= now:
-        try:
-            jp2_id, actual_date = hv_get_closest_image(source_id, t)
-            if not jp2_id or not actual_date or jp2_id in seen_ids:
-                t += timedelta(minutes=1); continue
-            seen_ids.add(jp2_id)
-            png_bytes = hv_download_image_png(jp2_id, HV_IMAGESCALE)
-            if png_bytes and save_jpeg_and_thumb(key, jp2_id, actual_date, png_bytes):
-                saved += 1
-        except Exception as e:
-            log(f"{key}: backfill fel vid {t.isoformat()}Z: {e}")
-        t += timedelta(minutes=1)
-    if saved:
-        log(f"{key}: backfill sparade {saved} bilder (senaste {minutes} min).")
-    else:
-        log(f"{key}: backfill hittade inget nytt i senaste {minutes} min.")
-    return saved
+def _run_analysis(cmd: list[str], clears_busy: bool = False) -> None:
+    try:
+        res = subprocess.run(cmd, capture_output=True, text=True, timeout=CH_TIMEOUT_SECONDS)
+        for line in (res.stdout or "").strip().splitlines()[-5:]:
+            log(line)
+        if res.returncode != 0:
+            log(f"Analysis {cmd[1]} exited {res.returncode}: {(res.stderr or '').strip()[-400:]}")
+    except Exception as e:
+        log(f"Analysis {cmd[1]} error: {e}")
+    finally:
+        if clears_busy:
+            _ANALYSIS_BUSY.clear()
 
 
-def backfill_range(key: str, source_id: int, start_dt: datetime, end_dt: datetime, step_minutes: int) -> int:
-    """
-    Backfilla ett intervall i 'step_minutes'-steg (unika jp2_id).
-    """
-    seen_ids, saved = set(), 0
+def schedule_coronal_hole_analysis(path: Path, now: datetime | None = None) -> bool:
+    """Analyse a new SDO_211 frame at most every CH_INTERVAL_MINUTES, off the poll thread."""
+    global _LAST_CH_RUN
+    if not CH_ENABLE:
+        return False
+    now = now or datetime.now(timezone.utc)
+    if _LAST_CH_RUN and now - _LAST_CH_RUN < timedelta(minutes=CH_INTERVAL_MINUTES):
+        return False
+    if _ANALYSIS_BUSY.is_set():
+        return False
+    _ANALYSIS_BUSY.set()
+    _LAST_CH_RUN = now
+    ANALYSIS_POOL.submit(_run_analysis, ["python3", "detect_coronal_hole.py", "--file", str(path),
+                                         "--min-interval", str(CH_INTERVAL_MINUTES)], True)
+    return True
+
+
+def schedule_swpc_ingest(path: Path) -> None:
+    """Read SWPC coronal hole numbers from a new synoptic map, queued behind other analysis."""
+    if CH_ENABLE:
+        ANALYSIS_POOL.submit(_run_analysis, ["python3", "coronal_hole_swpc.py", "ingest", "--file", str(path)])
+
+
+# ------------------------------------------------------------
+# Backfill-funktioner (körs i BACKFILL_POOL, aldrig i poll-loopen)
+# ------------------------------------------------------------
+def existing_minutes(key: str, start: datetime, end: datetime) -> set[str]:
+    """'YYYYMMDDTHHMM' keys of saved frames in [start, end], from one directory scan."""
+    days = set()
+    d = start.date()
+    while d <= end.date():
+        days.add(d.strftime("%Y%m%d"))
+        d += timedelta(days=1)
+    prefix = f"{key}_"
+    out = set()
+    try:
+        with os.scandir(IMAGE_ROOT / key) as it:
+            for entry in it:
+                name = entry.name
+                if name.startswith(prefix) and name[len(prefix):len(prefix) + 8] in days and "_thumb" not in name:
+                    out.add(name[len(prefix):len(prefix) + 13])
+    except FileNotFoundError:
+        pass
+    return out
+
+
+def _minute_covered(t: datetime, have: set[str], tolerance_min: int) -> bool:
+    for k in range(-tolerance_min, tolerance_min + 1):
+        if (t + timedelta(minutes=k)).strftime("%Y%m%dT%H%M") in have:
+            return True
+    return False
+
+
+def backfill_range(key: str, source_id: int, start_dt: datetime, end_dt: datetime, step_minutes: int,
+                   tolerance_min: int | None = None) -> int:
+    """Fill gaps in [start_dt, end_dt]. Minutes that already have a frame are skipped without any request."""
+    if start_dt.tzinfo is None:
+        start_dt = start_dt.replace(tzinfo=timezone.utc)
+    if end_dt.tzinfo is None:
+        end_dt = end_dt.replace(tzinfo=timezone.utc)
+    tol = max(1, step_minutes // 2) if tolerance_min is None else tolerance_min
+    have = existing_minutes(key, start_dt, end_dt)
+    seen_ids, saved, requested = set(), 0, 0
     t = start_dt
     while t <= end_dt:
+        if _minute_covered(t, have, tol):
+            t += timedelta(minutes=step_minutes)
+            continue
         try:
+            requested += 1
             jp2_id, actual_date = hv_get_closest_image(source_id, t)
-            if not jp2_id or not actual_date or jp2_id in seen_ids:
-                t += timedelta(minutes=step_minutes); continue
-            seen_ids.add(jp2_id)
-            png_bytes = hv_download_image_png(jp2_id, HV_IMAGESCALE)
-            if png_bytes and save_jpeg_and_thumb(key, jp2_id, actual_date, png_bytes):
-                saved += 1
+            if jp2_id and actual_date and jp2_id not in seen_ids:
+                seen_ids.add(jp2_id)
+                if not image_path(key, actual_date).exists():
+                    png_bytes = hv_download_image_png(jp2_id, HV_IMAGESCALE)
+                    if png_bytes and save_jpeg_and_thumb(key, jp2_id, actual_date, png_bytes):
+                        saved += 1
+                have.add(normalize_hv_date_string(actual_date)[:13])
         except Exception as e:
-            log(f"{key}: daily backfill fel {t.isoformat()}Z: {e}")
+            log(f"{key}: backfill fel {t.isoformat()}: {e}")
         t += timedelta(minutes=step_minutes)
+    log(f"{key}: backfill {start_dt:%Y-%m-%d %H:%M} → {end_dt:%Y-%m-%d %H:%M} UTC: "
+        f"{requested} förfrågningar, {saved} nya bilder")
     return saved
+
+
+def backfill_recent(key: str, source_id: int, minutes: int) -> int:
+    now = datetime.now(timezone.utc)
+    return backfill_range(key, source_id, now - timedelta(minutes=minutes), now, 1)
+
+
+def yesterday_range(now: datetime) -> tuple[datetime, datetime]:
+    """Yesterday 00:00:00 to 23:59:59 UTC (one day, not two)."""
+    today = now.astimezone(timezone.utc).replace(hour=0, minute=0, second=0, microsecond=0)
+    return today - timedelta(days=1), today - timedelta(seconds=1)
+
+
+def daily_backfill_due(state: dict, now: datetime) -> bool:
+    """Due once per UTC day after DAILY_BACKFILL_HHMM, also when that minute was missed."""
+    if not DAILY_BACKFILL_ENABLE:
+        return False
+    hh, mm = map(int, DAILY_BACKFILL_HHMM.split(":"))
+    now = now.astimezone(timezone.utc)
+    with STATE_LOCK:
+        done = state.get("daily.backfill_ymd")
+    return done != now.strftime("%Y%m%d") and (now.hour, now.minute) >= (hh, mm)
 
 
 def backfill_yesterday_full_day(state: dict) -> int:
-    """
-    Backfilla hela gårdagen (UTC) i DAILY_BACKFILL_STEP_MIN.
-    Körs en gång per dygn (markeras i state['daily.backfill_ymd']).
-    """
-    if not DAILY_BACKFILL_ENABLE:
-        return 0
-
-    today_ymd = datetime.utcnow().strftime("%Y%m%d")
-    if state.get("daily.backfill_ymd") == today_ymd:
-        return 0
-
-    end = datetime.utcnow().replace(hour=0, minute=0, second=0, microsecond=0) - timedelta(seconds=1)
-    start = (end - timedelta(days=1)).replace(hour=0, minute=0, second=0, microsecond=0)
-
+    now = datetime.now(timezone.utc)
+    start, end = yesterday_range(now)
     total = 0
     for key, info in CHANNELS.items():
-        saved = backfill_range(key, info["source"], start, end, DAILY_BACKFILL_STEP_MIN)
-        log(f"{key}: daily backfill (UTC {start} → {end}, step={DAILY_BACKFILL_STEP_MIN}m) sparade {saved} bilder.")
-        total += saved
-
-    state["daily.backfill_ymd"] = today_ymd
+        total += backfill_range(key, info["source"], start, end, DAILY_BACKFILL_STEP_MIN)
+    with STATE_LOCK:
+        state["daily.backfill_ymd"] = now.strftime("%Y%m%d")
+    log(f"Daily backfill klar: {total} nya bilder.")
     return total
+
+
+def run_micro_backfills(keys: list[str]) -> int:
+    total = 0
+    for key in keys:
+        total += backfill_recent(key, CHANNELS[key]["source"], BACKFILL_MINUTES)
+    return total
+
+
+def submit_backfill(fn, *args) -> bool:
+    """Start background backfill work unless some is already running."""
+    global _BACKFILL_FUTURE
+    if _BACKFILL_FUTURE is not None and not _BACKFILL_FUTURE.done():
+        return False
+    _BACKFILL_FUTURE = BACKFILL_POOL.submit(fn, *args)
+    return True
 
 
 # ------------------------------------------------------------
@@ -412,7 +524,12 @@ def fetch_channel(key: str, wl: str, source_id: int, state: dict) -> bool:
                 log(f"{key}: inga nya bilder (id={jp2_id}, obs={ts_compact}).")
                 state[idle_key] = int(state.get(idle_key, 0)) + 1
                 return False
-        # ny bild
+        # ny bild (en backfill kan redan ha sparat den)
+        if image_path(key, actual_date).exists():
+            with STATE_LOCK:
+                state[last_key] = jp2_id
+                state[idle_key] = int(state.get(idle_key, 0)) + 1
+            return False
         png_bytes = hv_download_image_png(jp2_id, HV_IMAGESCALE)
         if not png_bytes:
             log(f"{key}: tom bilddata för id={jp2_id}.")
@@ -421,7 +538,7 @@ def fetch_channel(key: str, wl: str, source_id: int, state: dict) -> bool:
                 state[idle_key] = int(state.get(idle_key, 0)) + 1
             return False
 
-        if save_jpeg_and_thumb(key, jp2_id, actual_date, png_bytes):
+        if save_jpeg_and_thumb(key, jp2_id, actual_date, png_bytes, realtime=True):
             with STATE_LOCK:
                 state[last_key] = jp2_id
                 state[idle_key] = 0
@@ -491,6 +608,7 @@ def fetch_synoptic_if_changed(state: dict) -> bool:
         out_path = category_dir / f"{key}_{ts_str}.jpg"
         out_path.write_bytes(content)
         log(f"Synoptic: sparade {out_path.name}")
+        schedule_swpc_ingest(out_path)
 
         with STATE_LOCK:
             if new_etag:
@@ -703,6 +821,7 @@ def fetch_lyckebocam_latest(state: dict) -> bool:
 # Main loop
 # ------------------------------------------------------------
 def main_loop():
+    IMAGE_ROOT.mkdir(parents=True, exist_ok=True)
     state = load_state()
     log(
         "Startar SDO/Helioviewer-fetcher "
@@ -731,35 +850,25 @@ def main_loop():
                 except Exception as e:
                     log(f"Parallel fetch FEL: {e}")
 
-        # Per-kanal mikro-backfill (logga alltid beslutet)
-        for key, info in CHANNELS.items():
-            idle_key = f"{key}.idle_counter"
-            with STATE_LOCK:
-                idle_val = int(state.get(idle_key, 0))
-            if BACKFILL_MINUTES > 0 and idle_val >= BACKFILL_IDLE_CYCLES:
-                log(f"{key}: mikro-backfill triggas (idle_counter={idle_val} ≥ {BACKFILL_IDLE_CYCLES})...")
-                saved = backfill_recent(key, info["source"], BACKFILL_MINUTES)
-                with STATE_LOCK:
-                    state[idle_key] = 0  # nollställ oavsett utfall
-                if saved == 0:
-                    log(f"{key}: mikro-backfill hittade inget nytt.")
+        # Backfill körs i bakgrunden; poll-loopen väntar aldrig på den.
+        try:
+            if daily_backfill_due(state, datetime.now(timezone.utc)):
+                if submit_backfill(backfill_yesterday_full_day, state):
+                    log("Daily backfill startad i bakgrunden.")
             else:
-                log(f"{key}: mikro-backfill ej triggat (idle_counter={idle_val} < {BACKFILL_IDLE_CYCLES}).")
-
-        # Daglig full-backfill av gårdagen på vald tid (UTC), en gång per dag
-        if DAILY_BACKFILL_ENABLE:
-            try:
-                hh, mm = map(int, DAILY_BACKFILL_HHMM.split(":"))
-                now_utc = datetime.utcnow()
-                # Kör endast en gång per minut för att undvika dubbeltrigg i samma minut
-                if now_utc.hour == hh and now_utc.minute == mm:
-                    saved_total = backfill_yesterday_full_day(state)
-                    if saved_total:
-                        log(f"Daily full backfill klar: {saved_total} nya bilder.")
-                        # sov för att inte trigga om under samma minut
-                        time.sleep(60)
-            except Exception as e:
-                log(f"Daily backfill trigger fel: {e}")
+                idle = []
+                for key in CHANNELS:
+                    with STATE_LOCK:
+                        idle_val = int(state.get(f"{key}.idle_counter", 0))
+                    if BACKFILL_MINUTES > 0 and idle_val >= BACKFILL_IDLE_CYCLES:
+                        idle.append(key)
+                if idle and submit_backfill(run_micro_backfills, idle):
+                    log(f"Mikro-backfill startad i bakgrunden för {', '.join(idle)}.")
+                    with STATE_LOCK:
+                        for key in idle:
+                            state[f"{key}.idle_counter"] = 0
+        except Exception as e:
+            log(f"Backfill trigger fel: {e}")
 
         save_state(state)
         time.sleep(POLL_SECONDS)

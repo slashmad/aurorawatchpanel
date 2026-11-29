@@ -1,316 +1,199 @@
-# detect_coronal_hole.py
-from pathlib import Path
-from datetime import datetime, timezone
-import cv2
-import numpy as np
-import pymysql
-import shutil
+"""Coronal hole analysis of SDO/AIA 211 frames (replaces the AIA 193 detector).
+
+Usage (inside the backend image, working directory /app):
+
+    python detect_coronal_hole.py --file /app/data/images/SDO_211/SDO_211_20261128T013222Z.jpg
+    python detect_coronal_hole.py --latest
+    python detect_coronal_hole.py --backfill --since 2026-11-01 --until 2026-11-28 --every 60
+    python detect_coronal_hole.py --rebuild-tracks --since 2026-11-01
+
+Backfill only reads local SDO_211 files; it downloads at most one HMI
+magnetogram per hour of data (about 1 MB each) unless --no-hmi is given.
+"""
+from __future__ import annotations
+
 import argparse
-from typing import Optional
-from utils import DB as DB_CONFIG
+import os
+import re
+import sys
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
 
-IMAGE_DIR = Path("/app/data/images/SDO_193")
-BATCH_DIR = Path("/app/data/images/SDO_BATCH/193")
-HOLE_DIR = Path("/app/data/images/coronal-holes")
-HOLE_DIR.mkdir(parents=True, exist_ok=True)
-
-DEBUG_MASK = False  # Set True to save debug masks
-
-EARTH_FACING_LIMIT_DEG = 60.0  # frames within +/- 60 deg from disk center are considered "earth-facing"
-
-def carrington_rotation(dt):
-    JD = dt.timestamp() / 86400.0 + 2440587.5
-    CARRINGTON_START_JD = 2398167.29583
-    ROTATION_PERIOD = 27.2753
-    return int((JD - CARRINGTON_START_JD) / ROTATION_PERIOD) + 1
+IMAGE_ROOT = Path(os.getenv("AURORA_IMAGE_ROOT", "/app/data/images"))
+SOURCE_DIR = IMAGE_ROOT / "SDO_211"
+OVERLAY_ROOT = IMAGE_ROOT / "coronal-holes"
+OVERLAY_SUBDIR = "211"
+OVERLAY_SIZE = 768
+FILE_RE = re.compile(r"^SDO_211_(\d{8}T\d{6})Z\.jpg$")
+DEFAULT_INTERVAL_MIN = float(os.getenv("CH_INTERVAL_MINUTES", "10"))
 
 
-def detect_coronal_hole(image_path):
-    img = cv2.imread(str(image_path), cv2.IMREAD_GRAYSCALE)
+def parse_timestamp(name: str) -> datetime | None:
+    m = FILE_RE.match(name)
+    if not m:
+        return None
+    return datetime.strptime(m.group(1), "%Y%m%dT%H%M%S").replace(tzinfo=timezone.utc)
+
+
+def overlay_relative(ts: datetime) -> str:
+    return f"{OVERLAY_SUBDIR}/{ts:%Y/%m/%d}/SDO_211_{ts:%Y%m%dT%H%M%S}Z_ch.jpg"
+
+
+def write_overlay(img_bgr, det, ts: datetime) -> str:
+    import cv2
+    from PIL import Image
+
+    import coronal_hole_detection as chd
+    from image_labels import draw_label, label_text
+
+    ov = chd.render_overlay(img_bgr, det, OVERLAY_SIZE)
+    pil = Image.fromarray(cv2.cvtColor(ov, cv2.COLOR_BGR2RGB))
+    draw_label(pil, label_text("SDO/AIA 211", ts), backdrop=True)
+    rel = overlay_relative(ts)
+    target = OVERLAY_ROOT / rel
+    target.parent.mkdir(parents=True, exist_ok=True)
+    tmp = target.with_name(target.name + ".part")
+    pil.save(tmp, "JPEG", quality=84, optimize=True, progressive=True)
+    tmp.replace(target)
+    return rel
+
+
+def process_file(conn, path: Path, *, use_hmi: bool = True, min_interval_min: float = 0.0,
+                 force: bool = False, track: bool = True, log=print) -> int | None:
+    """Analyse one AIA 211 file. Returns the frame id, or None when skipped."""
+    import cv2
+
+    import coronal_hole_detection as chd
+    import coronal_hole_store as store
+    from coronal_hole_tracking import RegionObs
+
+    ts = parse_timestamp(path.name)
+    if ts is None:
+        log(f"[CH] skip {path.name}: not an SDO_211 frame name")
+        return None
+    if not force and store.frame_exists_near(conn, ts, max(min_interval_min / 2.0, 0.01)):
+        return None
+    img = cv2.imread(str(path), cv2.IMREAD_COLOR)
     if img is None:
-        print("Could not read image:", image_path)
-        return None, None, None, None, None, None
+        log(f"[CH] could not read {path}")
+        return None
+    det = chd.detect(img, ts)
+    hmi_ts = None
+    if use_hmi and det.regions:
+        from hmi_magnetogram import nearest_magnetogram
 
-    h, w = img.shape
-    center_x, center_y = w // 2, h // 2
-    radius = int(0.40 * w)
-
-    # Circular mask (solar disk)
-    yy, xx = np.ogrid[:h, :w]
-    mask_circle = (xx - center_x) ** 2 + (yy - center_y) ** 2 <= radius ** 2
-
-    # Dark regions threshold
-    thresh_val = 60
-    mask_dark = (img < thresh_val) & mask_circle
-
-    # Remove outer limb (outer 4%)
-    inner_radius = int(radius * 0.96)
-    mask_inner = (xx - center_x) ** 2 + (yy - center_y) ** 2 <= inner_radius ** 2
-    mask_dark = mask_dark & mask_inner
-
-    # Morphological cleanup
-    kernel = np.ones((5, 5), np.uint8)
-    mask_dark = cv2.morphologyEx(mask_dark.astype(np.uint8), cv2.MORPH_OPEN, kernel)
-    mask_dark = cv2.morphologyEx(mask_dark, cv2.MORPH_CLOSE, kernel)
-
-    # Area fraction
-    area_fraction = float(mask_dark.sum()) / float(max(1, mask_circle.sum()))
-
-    # Find contours to locate largest hole
-    contours, _ = cv2.findContours(mask_dark.astype(np.uint8), cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-    if not contours:
-        return area_fraction, None, 0, 0, None, None
-    largest = max(contours, key=cv2.contourArea)
-    x, y, w_box, h_box = cv2.boundingRect(largest)
-
-    # Centroid longitude/latitude in degrees (no cropping)
-    M = cv2.moments(largest)
-    if M["m00"] != 0:
-        cx_hole = M["m10"] / M["m00"]
-        cy_hole = M["m01"] / M["m00"]
-    else:
-        cx_hole = x + w_box / 2.0
-        cy_hole = y + h_box / 2.0
-
-    # Normalize offsets by solar disk radius
-    dx = (cx_hole - center_x) / float(radius)
-    dy = (center_y - cy_hole) / float(radius)  # screen y grows downward -> invert for latitude
-
-    dx = float(np.clip(dx, -1.0, 1.0))
-    dy = float(np.clip(dy, -1.0, 1.0))
-
-    # Central meridian distance (longitude) and heliographic latitude (approx)
-    lon_deg = float(np.degrees(np.arcsin(dx)))  # [-90,+90]
-    lat_deg = float(np.degrees(np.arcsin(dy)))  # [-90,+90]
-
-    # Reuse 'preview' as an "earth-facing" flag for backward compatibility
-    preview = 1 if abs(lon_deg) <= EARTH_FACING_LIMIT_DEG else 0
+        mag = nearest_magnetogram(ts, log=log)
+        if mag is not None:
+            chd.sample_magnetogram(det, mag)
+            hmi_ts = mag.timestamp
+    overlay = write_overlay(img, det, ts)
+    frame_id, region_ids = store.save_frame(conn, det, path.name, overlay, hmi_ts)
+    if track and det.quality != "dark" and det.regions:
+        obs = [RegionObs(key=rid, carrington_lon=r.carrington_lon, lat_deg=r.lat_deg, lon_deg=r.lon_deg,
+                         area_frac=r.area_frac, cm_passage=r.cm_passage, polarity=r.polarity, b_mean_g=r.b_mean_g)
+               for rid, r in zip(region_ids, det.regions)]
+        store.track_frame(conn, frame_id, ts, det.carrington_rotation, obs)
+        store.link_swpc(conn, ts - timedelta(days=5))
+    pol = ", ".join(f"{r.polarity or '?'}{r.area_frac * 100:.1f}%" for r in det.regions) or "none"
+    log(f"[CH] {path.name}: quality={det.quality} total={det.total_area_frac * 100:.2f}% "
+        f"cm={det.cm_area_frac * 100:.1f}% regions={pol} hmi={'yes' if hmi_ts else 'no'}")
+    return frame_id
 
 
-    if DEBUG_MASK:
-        # Grundmasker
-        cv2.imwrite(str(HOLE_DIR / "DEBUG_sun_circle.jpg"), (mask_circle * 255).astype(np.uint8))
-        cv2.imwrite(str(HOLE_DIR / "DEBUG_dark_mask.jpg"), mask_dark * 255)
-
-        # Extra: original + overlay för visuell kontroll
-        debug_input = cv2.imread(str(image_path))
-        debug_overlay = debug_input.copy()
-        debug_overlay[mask_dark > 0] = (0, 0, 255)  # färga mörka områden röda
-        alpha = 0.4
-        blended = cv2.addWeighted(debug_input, 1 - alpha, debug_overlay, alpha, 0)
-        cv2.imwrite(str(HOLE_DIR / "DEBUG_input.jpg"), debug_input)
-        cv2.imwrite(str(HOLE_DIR / "DEBUG_overlay.jpg"), blended)
-
-    return area_fraction, (x, y, w_box, h_box), lon_deg, lat_deg, preview, mask_dark, mask_circle
+def list_sources(since: datetime | None, until: datetime | None) -> list[tuple[datetime, Path]]:
+    out = []
+    with os.scandir(SOURCE_DIR) as it:
+        for entry in it:
+            ts = parse_timestamp(entry.name)
+            if ts is None or (since and ts < since) or (until and ts > until):
+                continue
+            out.append((ts, Path(entry.path)))
+    out.sort()
+    return out
 
 
-def process_latest_image():
-    files = sorted([f for f in IMAGE_DIR.glob("SDO_193_*.jpg") if "_thumb" not in f.name], reverse=True)
-    if not files:
-        print("No SDO_193 images found.")
-        return
+def pick_every(files: list[tuple[datetime, Path]], minutes: float) -> list[tuple[datetime, Path]]:
+    """One file per `minutes` bucket (the first in each bucket)."""
+    chosen, last_bucket = [], None
+    step = max(1.0, minutes) * 60.0
+    for ts, p in files:
+        bucket = int(ts.timestamp() // step)
+        if bucket != last_bucket:
+            chosen.append((ts, p))
+            last_bucket = bucket
+    return chosen
 
-    latest = files[0]
-    dt_str = latest.stem.split("_")[2]
-    dt = datetime.strptime(dt_str, "%Y%m%dT%H%M%SZ").replace(tzinfo=timezone.utc)
-    rotation = carrington_rotation(dt)
 
-    area_fraction, bbox, lon_deg, lat_deg, preview, mask_dark, mask_circle = detect_coronal_hole(latest)
-    print(f"[DEBUG] area_fraction={area_fraction:.3f}, lon_deg={lon_deg:.1f}, lat_deg={lat_deg:.1f}, preview={preview}")
+def connect():
+    import pymysql
+    from utils import DB
 
-    detected = area_fraction > 0.03 or preview == 1
+    return pymysql.connect(**DB)
 
-    bbox_x, bbox_y, bbox_w, bbox_h = bbox if bbox else (None, None, None, None)
 
-    processed_filename = None
-    if detected:
-        thumb_name = latest.stem + "_thumb.jpg"
-        date_folder = dt.strftime("%Y/%m/%d")
-        target_dir = HOLE_DIR / date_folder
-        target_dir.mkdir(parents=True, exist_ok=True)
-
-        processed_filename = target_dir / thumb_name
-        img = cv2.imread(str(latest))
-        h, w = img.shape[:2]
-        scale = 700 / max(h, w)
-        thumb = cv2.resize(img, (int(w * scale), int(h * scale)), interpolation=cv2.INTER_AREA)
-        cv2.imwrite(str(processed_filename), thumb, [int(cv2.IMWRITE_JPEG_QUALITY), 90])
-        print(f"Saved coronal hole thumb: {processed_filename}")
-
-    relative_processed_filename = f"{dt.strftime('%Y/%m/%d')}/{latest.stem}_thumb.jpg" if processed_filename else None
-
-    conn = pymysql.connect(**DB_CONFIG)
-    with conn.cursor() as cur:
-        cur.execute(
-            """
-            INSERT INTO coronal_holes
-              (timestamp, filename, processed_filename, area_fraction,
-               bbox_x, bbox_y, bbox_w, bbox_h, carrington, detected,
-               lon_deg, lat_deg, preview)
-            VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
-            ON DUPLICATE KEY UPDATE
-              filename=VALUES(filename),
-              processed_filename=VALUES(processed_filename),
-              area_fraction=VALUES(area_fraction),
-              bbox_x=VALUES(bbox_x),
-              bbox_y=VALUES(bbox_y),
-              bbox_w=VALUES(bbox_w),
-              bbox_h=VALUES(bbox_h),
-              carrington=VALUES(carrington),
-              detected=VALUES(detected),
-              lon_deg=VALUES(lon_deg),
-              lat_deg=VALUES(lat_deg),
-              preview=VALUES(preview)
-            """,
-            (dt, latest.name, relative_processed_filename, area_fraction,
-             bbox_x, bbox_y, bbox_w, bbox_h, rotation, int(detected),
-             lon_deg, lat_deg, preview)
-        )
-    conn.close()
-
-    print(f"Processed: {latest.name}, area_fraction={area_fraction:.3f}, rotation={rotation}, detected={detected}")
-
-def iter_source_images(source_dir: Path, pattern: str = "SDO_193_*.jpg"):
-    """
-    Recursively yield image files matching pattern from source_dir, skipping thumbs.
-    """
-    # Use rglob so we can traverse YYYY/MM/DD subfolders (e.g., SDO_BATCH/193/10/01/..)
-    for f in source_dir.rglob(pattern):
-        if "_thumb" in f.name:
+def parse_date(s: str | None) -> datetime | None:
+    if not s:
+        return None
+    for fmt in ("%Y-%m-%dT%H:%M:%SZ", "%Y-%m-%dT%H:%M", "%Y-%m-%d"):
+        try:
+            return datetime.strptime(s, fmt).replace(tzinfo=timezone.utc)
+        except ValueError:
             continue
-        if f.is_file():
-            yield f
+    raise SystemExit(f"Bad date: {s}")
 
 
-def process_backfill(since: Optional[datetime] = None,
-                     until: Optional[datetime] = None,
-                     regenerate_thumbs: bool = False,
-                     source_dir: Optional[Path] = None,
-                     pattern: str = "SDO_193_*.jpg"):
-    src = source_dir or BATCH_DIR
-    print(f"[BACKFILL] Using source: {src}")
+def main(argv=None) -> int:
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    mode = ap.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--file", type=Path)
+    mode.add_argument("--latest", action="store_true")
+    mode.add_argument("--backfill", action="store_true")
+    mode.add_argument("--rebuild-tracks", action="store_true")
+    ap.add_argument("--since")
+    ap.add_argument("--until")
+    ap.add_argument("--every", type=float, default=60.0, help="backfill sampling in minutes (default 60)")
+    ap.add_argument("--min-interval", type=float, default=DEFAULT_INTERVAL_MIN,
+                    help="skip a frame when another analysed frame lies within half this many minutes")
+    ap.add_argument("--no-hmi", action="store_true")
+    ap.add_argument("--force", action="store_true", help="re-analyse frames that already exist")
+    args = ap.parse_args(argv)
 
-    files = sorted(iter_source_images(src, pattern))
-    if not files:
-        print("No SDO_193 images found for backfill.")
-        return
+    import coronal_hole_store as store
 
-    conn = pymysql.connect(**DB_CONFIG)
-    inserted, updated, skipped = 0, 0, 0
+    conn = connect()
+    try:
+        store.ensure_schema(conn)
+        if args.file:
+            process_file(conn, args.file, use_hmi=not args.no_hmi, min_interval_min=args.min_interval,
+                         force=args.force)
+        elif args.latest:
+            files = list_sources(datetime.now(timezone.utc) - timedelta(days=2), None)
+            if not files:
+                print("[CH] no recent SDO_211 frames")
+                return 1
+            process_file(conn, files[-1][1], use_hmi=not args.no_hmi, min_interval_min=args.min_interval,
+                         force=args.force)
+        elif args.backfill:
+            since = parse_date(args.since) or datetime.now(timezone.utc) - timedelta(days=3)
+            until = parse_date(args.until)
+            chosen = pick_every(list_sources(since, until), args.every)
+            print(f"[CH] backfill {len(chosen)} frames from {since:%Y-%m-%d %H:%M}")
+            done = 0
+            for _, p in chosen:
+                try:
+                    if process_file(conn, p, use_hmi=not args.no_hmi, min_interval_min=args.every,
+                                    force=args.force, track=False) is not None:
+                        done += 1
+                except Exception as exc:  # keep going; one bad frame must not stop a backfill
+                    print(f"[CH] {p.name} failed: {exc}")
+            print(f"[CH] backfill analysed {done} frames")
+            store.rebuild_tracks(conn, since)
+        else:
+            store.rebuild_tracks(conn, parse_date(args.since) or datetime.now(timezone.utc) - timedelta(days=30))
+    finally:
+        conn.close()
+    return 0
 
-    with conn.cursor() as cur:
-        for f in files:
-            try:
-                dt_str = f.stem.split("_")[2]
-                dt = datetime.strptime(dt_str, "%Y%m%dT%H%M%SZ").replace(tzinfo=timezone.utc)
-            except Exception:
-                skipped += 1
-                continue
-
-            if since and dt < since:
-                continue
-            if until and dt > until:
-                continue
-
-            rotation = carrington_rotation(dt)
-            area_fraction, bbox, lon_deg, lat_deg, preview, mask_dark, mask_circle = detect_coronal_hole(f)
-            detected = (area_fraction or 0) > 0.03 or preview == 1
-
-            bbox_x, bbox_y, bbox_w, bbox_h = bbox if bbox else (None, None, None, None)
-
-            # Thumb path (same logic as process_latest_image)
-            relative_processed_filename = None
-            processed_filename = None
-            if detected and regenerate_thumbs:
-                thumb_name = f.stem + "_thumb.jpg"
-                date_folder = dt.strftime("%Y/%m/%d")
-                target_dir = HOLE_DIR / date_folder
-                target_dir.mkdir(parents=True, exist_ok=True)
-                processed_filename = target_dir / thumb_name
-
-                img = cv2.imread(str(f))
-                if img is not None:
-                    h, w = img.shape[:2]
-                    scale = 700 / max(h, w)
-                    thumb = cv2.resize(img, (int(w * scale), int(h * scale)), interpolation=cv2.INTER_AREA)
-                    cv2.imwrite(str(processed_filename), thumb, [int(cv2.IMWRITE_JPEG_QUALITY), 90])
-                relative_processed_filename = f"{date_folder}/{f.stem}_thumb.jpg"
-
-            # Upsert (insert or update existing by unique key)
-            # Try INSERT; if duplicate, do UPDATE of dynamic fields.
-            try:
-                cur.execute(
-                    """
-                    INSERT INTO coronal_holes
-                      (timestamp, filename, processed_filename, area_fraction,
-                       bbox_x, bbox_y, bbox_w, bbox_h, carrington, detected,
-                       lon_deg, preview)
-                    VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
-                    """,
-                    (dt, f.name, relative_processed_filename, area_fraction,
-                     bbox_x, bbox_y, bbox_w, bbox_h, rotation, int(detected),
-                     lon_deg, preview)
-                )
-                inserted += 1
-            except pymysql.err.IntegrityError:
-                # Row exists -> UPDATE latest fields (keep existing thumb if we didn't regenerate)
-                cur.execute(
-                    """
-                    UPDATE coronal_holes
-                       SET processed_filename = COALESCE(%s, processed_filename),
-                           area_fraction = %s,
-                           bbox_x = %s, bbox_y = %s, bbox_w = %s, bbox_h = %s,
-                           carrington = %s, detected = %s,
-                           lon_deg = %s, preview = %s
-                     WHERE timestamp = %s AND filename = %s
-                    """,
-                    (relative_processed_filename, area_fraction,
-                     bbox_x, bbox_y, bbox_w, bbox_h,
-                     rotation, int(detected),
-                     lon_deg, preview,
-                     dt, f.name)
-                )
-                updated += 1
-
-    conn.close()
-    print(f"[BACKFILL] inserted={inserted}, updated={updated}, skipped={skipped}")
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description="Detect coronal holes from SDO_193 images")
-    parser.add_argument("--mode", choices=["latest", "backfill"], default="latest")
-    parser.add_argument("--since", type=str, default=None, help="ISO date YYYY-MM-DD or UTC like 2025-10-01T00:00:00Z")
-    parser.add_argument("--until", type=str, default=None, help="ISO date YYYY-MM-DD or UTC like 2025-10-08T23:59:59Z")
-    parser.add_argument("--regen-thumbs", action="store_true", help="Regenerate thumbs during backfill")
-
-    # NEW: source directory & filename pattern (so we can backfill from SDO_BATCH/193)
-    parser.add_argument("--source-dir", type=str, default=None,
-                        help="Root folder to scan images from (e.g., /app/data/images/SDO_BATCH/193)")
-    parser.add_argument("--pattern", type=str, default="SDO_193_*.jpg",
-                        help="Filename glob pattern (default: SDO_193_*.jpg)")
-
-    args = parser.parse_args()
-
-    def parse_dt(s):
-        if not s:
-            return None
-        try:
-            if "T" in s:
-                return datetime.strptime(s, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
-            return datetime.strptime(s, "%Y-%m-%d").replace(tzinfo=timezone.utc)
-        except Exception:
-            raise SystemExit(f"Bad date format: {s}")
-
-    if args.mode == "latest":
-        process_latest_image()
-    else:
-        since_dt = parse_dt(args.since)
-        until_dt = parse_dt(args.until)
-        src_dir = Path(args.source_dir) if args.source_dir else None
-        process_backfill(
-            since_dt, until_dt,
-            regenerate_thumbs=args.regen_thumbs,
-            source_dir=src_dir,
-            pattern=args.pattern
-        )
-
-#    python3 detect_coronal_hole.py --mode backfill --source-dir /app/data/images/SDO_BATCH/193 --since 2025-01-01 --until 2025-01-31 --regen-thumbs --pattern "*.png"
+    sys.exit(main())

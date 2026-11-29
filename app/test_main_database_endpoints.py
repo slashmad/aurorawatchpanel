@@ -1074,6 +1074,9 @@ class ReplayDayEndpointTests(unittest.TestCase):
             allsky_file = allsky_day / "image-20260802020000.jpg"
             sdo_file.write_bytes(b"sdo fixture")
             allsky_file.write_bytes(b"allsky fixture")
+            sdo211_dir = image_root / "coronal-holes/211/2026/08/02"
+            sdo211_dir.mkdir(parents=True)
+            (sdo211_dir / "SDO_211_20260802T001005Z_ch.jpg").write_bytes(b"sdo 211 fixture")
 
             with (
                 patch.object(main, "DATA_DIR", data_root),
@@ -1113,6 +1116,11 @@ class ReplayDayEndpointTests(unittest.TestCase):
                 "time": "2026-08-02T00:00:05Z",
                 "url": "/data/images/coronal-holes/2026/08/02/SDO_193_20260802T000005Z_thumb.jpg",
                 "filename": "SDO_193_20260802T000005Z_thumb.jpg",
+            }],
+            "sdo_211": [{
+                "time": "2026-08-02T00:10:05Z",
+                "url": "/data/images/coronal-holes/211/2026/08/02/SDO_211_20260802T001005Z_ch.jpg",
+                "filename": "SDO_211_20260802T001005Z_ch.jpg",
             }],
             "allsky": [{
                 "time": "2026-08-02T00:00:00Z",

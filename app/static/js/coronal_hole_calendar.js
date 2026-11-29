@@ -1,76 +1,56 @@
+// Coronal Hole Calendar: observed central-meridian passages, expected high-speed
+// stream (HSS) windows and recurrence predictions one or more rotations ahead.
 (function () {
   "use strict";
 
   const OVERLAY_ID = "chcal-overlay";
   const BTN_ID = "btn-open-ch-calendar";
   const STYLE_ID = "chcal-style";
-  const API_BASE = "/api/coronal_holes/grouped";
+  const API = "/api/coronal_holes/grouped";
 
-  // ----------------- local safe helpers -----------------
-  function buildAbsUrl(path) {
-    if (!path || String(path).trim() === "" || String(path).includes("/undefined"))
-      return "";
-    try {
-      return new URL(path, window.location.origin).toString();
-    } catch {
-      return "";
-    }
-  }
+  const esc = (v) => String(v ?? "").replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+  const dayKey = (d) => d.toISOString().slice(0, 10);
+  const fmtDay = (iso) => iso ? new Date(iso).toLocaleDateString("en-GB", { day: "numeric", month: "short", timeZone: "UTC" }) : "–";
+  const fmtTime = (iso) => iso ? new Date(iso).toLocaleString("en-GB", { day: "numeric", month: "short", hour: "2-digit", minute: "2-digit", timeZone: "UTC" }) + " UTC" : "–";
 
-  async function safeFetch(url, init) {
-    const u = buildAbsUrl(url);
-    if (!u) {
-      console.warn("[CHCAL] Blocked fetch to bad URL:", url);
-      return new Response(null, { status: 400, statusText: "Bad URL" });
-    }
-    console.log("[CHCAL] Fetch:", u);
-    return fetch(u, init);
-  }
-
-  // ----------------- styles (scoped) -----------------
   const css = `
   #${OVERLAY_ID}{position:fixed;inset:0;display:none;z-index:9999}
   #${OVERLAY_ID}[data-open="1"]{display:block}
-  #${OVERLAY_ID} .chcal-backdrop{position:absolute;inset:0;background:rgba(0,0,0,0.55)}
-  #${OVERLAY_ID} .chcal-modal{position:absolute;inset:5% 8%;background:#0b0f14;border:1px solid #1f2937;border-radius:18px;
-    box-shadow:0 10px 40px rgba(0,0,0,0.35);display:flex;flex-direction:column;padding:16px;gap:10px;color:#e5e7eb;z-index:10000}
-  .chcal-header{display:flex;align-items:center;justify-content:space-between}
+  #${OVERLAY_ID} .chcal-backdrop{position:absolute;inset:0;background:rgba(0,0,0,.6)}
+  #${OVERLAY_ID} .chcal-modal{position:absolute;inset:4% 6%;background:#0b0f14;border:1px solid #1f2937;border-radius:16px;
+    box-shadow:0 10px 40px rgba(0,0,0,.35);display:flex;flex-direction:column;padding:14px 16px;gap:10px;color:#e5e7eb;overflow:auto}
+  .chcal-header{display:flex;align-items:center;justify-content:space-between;gap:12px}
   .chcal-header h3{margin:0;font-size:1.1rem}
   .chcal-close{background:transparent;border:0;color:#9ca3af;font-size:1.8rem;line-height:1;cursor:pointer}
   .chcal-toolbar{display:flex;align-items:center;gap:12px;justify-content:center}
-  .chcal-nav{border:0;background:#111827;color:#e5e7eb;padding:.25rem .6rem;border-radius:8px;cursor:pointer}
-  .chcal-month{min-width:220px;text-align:center;font-weight:600}
-  .chcal-grid-head,.chcal-grid{display:grid;grid-template-columns:repeat(7,1fr);gap:6px}
+  .chcal-nav{border:0;background:#111827;color:#e5e7eb;padding:.25rem .7rem;border-radius:8px;cursor:pointer}
+  .chcal-month{min-width:200px;text-align:center;font-weight:600}
+  .chcal-legend{display:flex;flex-wrap:wrap;gap:14px;justify-content:center;font-size:.82rem;opacity:.85}
+  .chcal-legend span{display:inline-flex;align-items:center;gap:6px}
+  .chcal-grid-head,.chcal-grid{display:grid;grid-template-columns:repeat(7,minmax(0,1fr));gap:6px}
   .chcal-grid-head div{opacity:.7;text-align:center;font-size:.85rem}
-  .chcal-cell{min-height:68px;background:#0f172a;border:1px solid #1f2937;border-radius:12px;padding:6px 8px;position:relative;cursor:pointer}
+  .chcal-cell{min-height:74px;background:#0f172a;border:1px solid #1f2937;border-radius:10px;padding:5px 6px;position:relative;cursor:pointer;overflow:hidden}
   .chcal-cell[aria-disabled="true"]{visibility:hidden}
+  .chcal-cell.is-today{border-color:#60a5fa}
+  .chcal-cell.is-selected{outline:2px solid #fbbf24}
   .chcal-day{font-size:.9rem;opacity:.9}
-
-  /* original single dot kept as base style (used for both dots) */
-  .chcal-hit{width:10px;height:10px;border-radius:50%}
-
-  /* OBSERVED intensity (existing colors) */
-  .hit-0{display:none}
-  .hit-1{background:#22c55e;box-shadow:0 0 0 4px rgba(34,197,94,0.12)}
-  .hit-2{background:#eab308;box-shadow:0 0 0 4px rgba(234,179,8,0.12)}
-  .hit-3{background:#ef4444;box-shadow:0 0 0 4px rgba(239,68,68,0.12)}
-
-  /* Wrapper to hold two dots in the corner */
-  .chcal-hits{position:absolute;right:8px;bottom:8px;display:flex;gap:6px;align-items:center}
-  .chcal-hits .chcal-hit{position:static} /* override absolute positioning */
-
-  /* PREDICTED intensity (blue-ish scale) */
-  .pred-0{display:none}
-  .pred-1{background:#3bb3ff;box-shadow:0 0 0 4px rgba(59,179,255,.12)}
-  .pred-2{background:#1994e8;box-shadow:0 0 0 4px rgba(25,148,232,.16)}
-  .pred-3{background:#0d7ecb;box-shadow:0 0 0 4px rgba(13,126,203,.20)}
-
-  .chcal-details{margin-top:8px;border-top:1px solid #1f2937;padding-top:10px;display:grid;gap:8px;grid-template-columns:repeat(auto-fill,minmax(180px,1fr))}
-  .chcal-thumb{background:#0b1220;border:1px solid #1f2937;border-radius:12px;overflow:hidden}
-  .chcal-thumb img{display:block;width:100%;height:auto}
-  .chcal-empty{opacity:.6}
-  .chcal-predicted{border:1px dashed #ff0;background:rgba(255,255,0,0.1)}
-  .chcal-pred-text{font-size:.9em;color:#ff0}
+  .chcal-tags{display:flex;flex-wrap:wrap;gap:3px;margin-top:3px}
+  .chcal-tag{font-size:.7rem;padding:0 5px;border-radius:8px;border:1px solid transparent;white-space:nowrap}
+  .chcal-tag.pos{background:#7f1d1d;border-color:#f87171}
+  .chcal-tag.neg{background:#1e3a8a;border-color:#60a5fa}
+  .chcal-tag.mixed{background:#374151;border-color:#9ca3af}
+  .chcal-tag.pred{background:transparent;border-style:dashed}
+  .chcal-tag.highlat{opacity:.55}
+  .chcal-hss{position:absolute;left:0;right:0;bottom:0;height:6px;background:#f59e0b}
+  .chcal-hss.pred{background:repeating-linear-gradient(90deg,#f59e0b 0 6px,transparent 6px 10px)}
+  .chcal-swatch{width:14px;height:6px;background:#f59e0b;display:inline-block}
+  .chcal-swatch.pred{background:repeating-linear-gradient(90deg,#f59e0b 0 4px,transparent 4px 7px)}
+  .chcal-details{border-top:1px solid #1f2937;padding-top:10px;display:grid;gap:10px;grid-template-columns:repeat(auto-fill,minmax(260px,1fr))}
+  .chcal-item{background:#0b1220;border:1px solid #1f2937;border-radius:12px;padding:8px 10px;font-size:.88rem;line-height:1.45}
+  .chcal-item.pred{border-style:dashed}
+  .chcal-item img{display:block;width:100%;height:auto;border-radius:8px;margin-top:6px}
+  .chcal-empty{opacity:.65}
+  @media (max-width:700px){#${OVERLAY_ID} .chcal-modal{inset:0;border-radius:0}.chcal-cell{min-height:60px}}
   `;
 
   function injectStyleOnce() {
@@ -88,262 +68,180 @@
     overlay.id = OVERLAY_ID;
     overlay.innerHTML = `
       <div class="chcal-backdrop" data-chcal-close></div>
-      <div class="chcal-modal">
+      <div class="chcal-modal" role="dialog" aria-label="Coronal Hole Calendar">
         <div class="chcal-header">
           <h3>Coronal Hole Calendar</h3>
-          <button class="chcal-close" data-chcal-close>×</button>
+          <button class="chcal-close" data-chcal-close aria-label="Close">×</button>
         </div>
         <div class="chcal-toolbar">
-          <button data-nav="prev" class="chcal-nav">◀</button>
+          <button data-nav="prev" class="chcal-nav" aria-label="Previous month">◀</button>
           <span class="chcal-month"></span>
-          <button data-nav="next" class="chcal-nav">▶</button>
+          <button data-nav="next" class="chcal-nav" aria-label="Next month">▶</button>
+        </div>
+        <div class="chcal-legend">
+          <span><span class="chcal-tag pos">CH +</span> central-meridian passage, positive</span>
+          <span><span class="chcal-tag neg">CH −</span> negative</span>
+          <span><span class="chcal-tag pos pred">CH</span> predicted recurrence</span>
+          <span><span class="chcal-swatch"></span> expected HSS (2–4 d after passage)</span>
+          <span><span class="chcal-swatch pred"></span> predicted HSS</span>
         </div>
         <div class="chcal-grid-head"></div>
         <div class="chcal-grid"></div>
         <div class="chcal-details"></div>
       </div>`;
     document.body.appendChild(overlay);
+    const head = overlay.querySelector(".chcal-grid-head");
+    ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"].forEach(w => {
+      const d = document.createElement("div");
+      d.textContent = w;
+      head.appendChild(d);
+    });
     return overlay;
   }
 
-  function setOpen(overlay, v) {
-    overlay.setAttribute("data-open", v ? "1" : "0");
-    document.body.style.overflow = v ? "hidden" : "";
+  function setOpen(overlay, open) {
+    overlay.setAttribute("data-open", open ? "1" : "0");
+    document.body.style.overflow = open ? "hidden" : "";
   }
 
-  // -------- data -----------
+  const polClass = (it) => it.polarity === "+" ? "pos" : it.polarity === "-" ? "neg" : "mixed";
+  const name = (it) => it.swpc_number != null ? `CH ${it.swpc_number}` : `#${it.track_id}`;
 
-  function monthKeyUTC(y, m) {
-    const yStr = String(y);
-    const mStr = String(m + 1).padStart(2, "0");
-    return `${yStr}-${mStr}`;
-  }
-
-  async function fetchMonthCalendar(y, m) {
-    const key = monthKeyUTC(y, m);
-    const url = new URL(API_BASE, window.location.origin);
-    url.searchParams.set("month", key);
-    const r = await safeFetch(url.toString(), { cache: "no-cache" });
-    if (!r.ok) throw new Error(`HTTP ${r.status}`);
-    return r.json(); // { groups: [...], predictions: [...] }
-  }
-
-  // Build per-day stats (observed vs predicted) and also hold the items per day
-  function buildByDateMap(groups, predictions) {
-    const byDate = Object.create(null);
-    const all = [...(groups || []), ...(predictions || [])];
-
-    for (const it of all) {
-      const start = new Date(it.start_timestamp);
-      const end   = new Date(it.end_timestamp);
-      if (isNaN(start) || isNaN(end)) continue;
-
-      for (let d = new Date(Date.UTC(start.getUTCFullYear(), start.getUTCMonth(), start.getUTCDate()));
-           d <= new Date(Date.UTC(end.getUTCFullYear(), end.getUTCMonth(), end.getUTCDate()));
-           d.setUTCDate(d.getUTCDate() + 1)) {
-
-        const key = d.toISOString().slice(0,10);
-        if (!byDate[key]) byDate[key] = { obs: 0, pred: 0, items: [] };
-
-        const val = (it.count || 1);
-        if (it.predicted) byDate[key].pred += val;
-        else              byDate[key].obs  += val;
-
-        byDate[key].items.push(it);
+  // Map every UTC day to the passages and HSS windows that touch it.
+  function buildDays(payload) {
+    const days = Object.create(null);
+    const get = (k) => (days[k] ||= { cm: [], hss: [] });
+    const add = (it, predicted) => {
+      if (it.cm_passage) get(it.cm_passage.slice(0, 10)).cm.push({ ...it, predicted });
+      if (it.hss_start && it.hss_end) {
+        const end = new Date(it.hss_end);
+        for (let d = new Date(it.hss_start.slice(0, 10) + "T00:00:00Z"); d <= end; d.setUTCDate(d.getUTCDate() + 1)) {
+          get(dayKey(d)).hss.push({ ...it, predicted });
+        }
       }
+    };
+    (payload.observed || []).forEach(it => add(it, false));
+    (payload.predictions || []).forEach(it => add(it, true));
+    return days;
+  }
+
+  function itemHtml(it, kind) {
+    const pol = it.polarity === "+" ? "positive" : it.polarity === "-" ? "negative" : "mixed / unknown";
+    const b = it.b_mean_g != null ? ` (${it.b_mean_g > 0 ? "+" : ""}${it.b_mean_g.toFixed(1)} G)` : "";
+    const swpc = it.swpc_number != null
+      ? `SWPC CH ${esc(it.swpc_number)} (${it.swpc_source === "manual" ? "entered manually" : "from synoptic map"})`
+      : `Track #${esc(it.track_id)} (no SWPC number)`;
+    const lat = it.lat_deg != null ? `${it.lat_deg >= 0 ? "N" : "S"}${Math.abs(Math.round(it.lat_deg))}°` : "–";
+    const header = kind === "hss" ? "High-speed stream expected" : it.predicted ? "Predicted passage" : "Central-meridian passage";
+    return `
+      <div class="chcal-item ${it.predicted ? "pred" : ""}">
+        <b>${esc(header)}: ${esc(name(it))}</b><br>
+        ${esc(swpc)}<br>
+        Polarity: ${esc(pol + b)} · latitude ${esc(lat)}${it.geoeffective ? "" : " (high latitude, Earth impact less likely)"}<br>
+        Max area: ${esc(it.max_area_pct != null ? it.max_area_pct.toFixed(1) : "–")} % of the visible hemisphere<br>
+        CM passage: ${esc(fmtTime(it.cm_passage))}<br>
+        HSS window: ${esc(fmtDay(it.hss_start))} – ${esc(fmtDay(it.hss_end))}
+        ${it.predicted ? `<br>Recurrence of the ${esc(fmtDay(it.ref_cm_passage))} passage, ${esc(it.rotation_offset)} rotation(s) later · confidence ${Math.round((it.confidence || 0) * 100)} %` : ""}
+        ${it.overlay_url ? `<img loading="lazy" src="${esc(it.overlay_url)}" alt="${esc(name(it))} in SDO/AIA 211">` : ""}
+      </div>`;
+  }
+
+  function renderDetails(el, key, entry) {
+    if (!entry || (!entry.cm.length && !entry.hss.length)) {
+      el.innerHTML = `<div class="chcal-empty">${esc(key)}: no coronal hole passage or expected high-speed stream.</div>`;
+      return;
     }
-    return byDate;
-  }
-
-  // -------- UI -----------
-
-  function hitLevel(count) {
-    if (count >= 6) return 3;
-    if (count >= 3) return 2;
-    if (count >= 1) return 1;
-    return 0;
-  }
-
-  function init() {
-    injectStyleOnce();
-    const overlay = ensureOverlay();
-
-    document.addEventListener("click", (ev) => {
-      const openEl = ev.target.closest(`#${BTN_ID}, [data-chcal-open]`);
-      if (openEl) { ev.preventDefault(); openCalendar(overlay); }
-      const closeEl = ev.target.closest(`[data-chcal-close], .chcal-close, .chcal-backdrop`);
-      if (closeEl) { ev.preventDefault(); setOpen(overlay, false); }
+    const seen = new Set();
+    const hss = entry.hss.filter(it => {
+      const k = `${it.track_id}-${it.predicted}-${it.cm_passage}`;
+      if (seen.has(k)) return false;
+      seen.add(k);
+      return true;
     });
-
-    // weekday header
-    const elHead = overlay.querySelector(".chcal-grid-head");
-    if (elHead && !elHead.childElementCount) {
-      ["Mon","Tue","Wed","Thu","Fri","Sat","Sun"].forEach(w => {
-        const d = document.createElement("div"); d.textContent = w; elHead.appendChild(d);
-      });
-    }
+    el.innerHTML = entry.cm.map(it => itemHtml(it, "cm")).join("") + hss.map(it => itemHtml(it, "hss")).join("");
   }
 
   async function openCalendar(overlay) {
     setOpen(overlay, true);
-
     const now = new Date();
     let y = now.getUTCFullYear();
     let m = now.getUTCMonth();
-	let currentPayload = null; // cache last loaded { groups, predictions }
-
     const elTitle = overlay.querySelector(".chcal-month");
     const elGrid = overlay.querySelector(".chcal-grid");
     const elDetails = overlay.querySelector(".chcal-details");
-    const toolbar = overlay.querySelector(".chcal-toolbar");
-
-    function renderDetails(groupOrPred) {
-      if (!groupOrPred) {
-        elDetails.innerHTML = `<div class="chcal-empty">No coronal holes for selected day.</div>`;
-        return;
-      }
-
-      const isPredicted = !!groupOrPred.predicted;
-
-	// Find reference group's previous period (for predicted cards)
-	let prevStartISO = null, prevEndISO = null;
-	if (isPredicted) {
-	  const refGroup =
-		currentPayload && Array.isArray(currentPayload.groups)
-		  ? currentPayload.groups.find(g => g.id === groupOrPred.ref_group_id)
-		  : null;
-	  if (refGroup) {
-		prevStartISO = new Date(refGroup.start_timestamp).toISOString().slice(0, 10);
-		prevEndISO   = new Date(refGroup.end_timestamp).toISOString().slice(0, 10);
-	  } else if (groupOrPred.ref_start_date) {
-		// Fallback if backend only sent start
-		prevStartISO = String(groupOrPred.ref_start_date);
-	  }
-	}
-
-
-      // Choose image(s)
-      let imgUrls = [];
-      if (isPredicted) {
-        if (groupOrPred.ref_thumb) {
-          imgUrls = [groupOrPred.ref_thumb];
-        } else if (groupOrPred.ref_filename) {
-          imgUrls = ["/images/SDO_193/" + groupOrPred.ref_filename];
-        }
-      } else {
-        if (Array.isArray(groupOrPred.thumbs) && groupOrPred.thumbs.length) {
-          imgUrls = groupOrPred.thumbs;
-        } else if (Array.isArray(groupOrPred.processed_filenames) && groupOrPred.processed_filenames.length) {
-          imgUrls = groupOrPred.processed_filenames.map(rel => "/data/images/coronal-holes/" + rel);
-        } else if (Array.isArray(groupOrPred.filenames) && groupOrPred.filenames.length) {
-          imgUrls = groupOrPred.filenames.map(name => "/images/SDO_193/" + name);
-        }
-      }
-
-      const area = Number(
-        isPredicted ? groupOrPred.area_fraction
-                    : (Array.isArray(groupOrPred.area_fraction) ? groupOrPred.area_fraction[0] : groupOrPred.area_fraction) || 0
-      ).toFixed(2);
-
-      const carrington = isPredicted ? (groupOrPred.ref_carrington ?? groupOrPred.carrington) : groupOrPred.carrington;
-
-      const startDate = new Date(groupOrPred.start_timestamp).toISOString().slice(0, 10);
-      const endDate   = new Date(groupOrPred.end_timestamp).toISOString().slice(0, 10);
-
-	elDetails.innerHTML = `
-	  <div class="chcal-details ${isPredicted ? 'chcal-predicted' : ''}">
-		<div>Period: ${startDate} to ${endDate}</div>
-		<div>Carrington Rotation: ${carrington}</div>
-		<div>Area: ${area}%</div>
-		${
-		  isPredicted
-			? `<div class="chcal-pred-text">
-				 Predicted from Rot. ${groupOrPred.ref_carrington}
-				 ${prevStartISO ? `<span style="opacity:.85"> — last seen ${prevStartISO}${prevEndISO ? ` to ${prevEndISO}` : ""}</span>` : ""}
-			   </div>`
-			: `<div>Observations: ${groupOrPred.count}</div>`
-		}
-		${imgUrls.map(u => u ? `<div class="chcal-thumb"><img loading="lazy" src="${u}" alt="${startDate}"></div>` : "").join("")}
-	  </div>`;
-    }
 
     async function renderMonth() {
-      elTitle.textContent = new Date(Date.UTC(y, m, 1))
-        .toLocaleString(undefined, { month: "long", year: "numeric", timeZone: "UTC" });
-
+      elTitle.textContent = new Date(Date.UTC(y, m, 1)).toLocaleString("en-GB", { month: "long", year: "numeric", timeZone: "UTC" });
+      elGrid.innerHTML = "";
+      elDetails.innerHTML = '<div class="chcal-empty">Loading…</div>';
       let payload;
       try {
-        payload = await fetchMonthCalendar(y, m);
+        const url = new URL(API, window.location.origin);
+        url.searchParams.set("month", `${y}-${String(m + 1).padStart(2, "0")}`);
+        const r = await fetch(url, { cache: "no-cache" });
+        if (!r.ok) throw new Error(`HTTP ${r.status}`);
+        payload = await r.json();
       } catch (err) {
-        console.error("[CHCAL] Could not load data:", err);
-        elGrid.innerHTML = "";
-        elDetails.innerHTML = `<div class="chcal-empty">Could not load data.</div>`;
+        elDetails.innerHTML = `<div class="chcal-empty">Could not load data (${esc(err.message)}).</div>`;
         return;
       }
-
-	  currentPayload = payload;
-
-      // Build map per date with obs/pred counts and items
-      const byDate = buildByDateMap(payload.groups, payload.predictions);
-
-      // grid
-      elGrid.innerHTML = "";
-      const firstDow = (new Date(Date.UTC(y, m, 1)).getUTCDay() + 6) % 7; // 0=Mon
+      const days = buildDays(payload);
+      const firstDow = (new Date(Date.UTC(y, m, 1)).getUTCDay() + 6) % 7;
       const daysInMonth = new Date(Date.UTC(y, m + 1, 0)).getUTCDate();
-
+      const todayKey = dayKey(new Date());
       for (let i = 0; i < firstDow; i++) {
         const ph = document.createElement("div");
         ph.className = "chcal-cell";
         ph.setAttribute("aria-disabled", "true");
         elGrid.appendChild(ph);
       }
-
       for (let d = 1; d <= daysInMonth; d++) {
-        const dateKey = new Date(Date.UTC(y, m, d)).toISOString().slice(0, 10);
-        const stats = byDate[dateKey] || { obs: 0, pred: 0, items: [] };
-
+        const key = dayKey(new Date(Date.UTC(y, m, d)));
+        const entry = days[key];
         const cell = document.createElement("div");
-        cell.className = "chcal-cell";
-        cell.innerHTML = `<div class="chcal-day">${d}</div><div class="chcal-hits"></div>`;
-        const hits = cell.querySelector(".chcal-hits");
-
-        // Observed dot (uses existing hit-1..3 palette)
-        const obsLvl = hitLevel(stats.obs);
-        const dotObs = document.createElement("span");
-        dotObs.className = `chcal-hit hit-${obsLvl}`;
-        hits.appendChild(dotObs);
-
-        // Predicted dot (blue palette pred-1..3)
-        const predLvl = hitLevel(stats.pred);
-        const dotPred = document.createElement("span");
-        dotPred.className = `chcal-hit pred-${predLvl}`;
-        hits.appendChild(dotPred);
-
-        // Click: prefer showing an observed item if available, else first predicted
-        const prefer = stats.items.find(i => !i.predicted) || stats.items.find(i => i.predicted);
-        cell.addEventListener("click", () => renderDetails(prefer || null));
-
+        cell.className = "chcal-cell" + (key === todayKey ? " is-today" : "");
+        cell.tabIndex = 0;
+        const tags = (entry?.cm || []).map(it =>
+          `<span class="chcal-tag ${polClass(it)} ${it.predicted ? "pred" : ""} ${it.geoeffective ? "" : "highlat"}">${esc(name(it))} ${esc(it.polarity === "-" ? "−" : it.polarity || "")}</span>`).join("");
+        const hss = entry?.hss?.length
+          ? `<div class="chcal-hss ${entry.hss.every(it => it.predicted) ? "pred" : ""}" title="Expected high-speed stream"></div>` : "";
+        cell.innerHTML = `<div class="chcal-day">${d}</div><div class="chcal-tags">${tags}</div>${hss}`;
+        const select = () => {
+          elGrid.querySelectorAll(".is-selected").forEach(c => c.classList.remove("is-selected"));
+          cell.classList.add("is-selected");
+          renderDetails(elDetails, key, entry);
+        };
+        cell.addEventListener("click", select);
+        cell.addEventListener("keydown", (e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); select(); } });
         elGrid.appendChild(cell);
+        if (key === todayKey) select();
       }
-
-      // auto select today if available
-      const todayKey = new Date().toISOString().slice(0, 10);
-      const todayPrefer = (byDate[todayKey]?.items || []).find(i => !i.predicted)
-                         || (byDate[todayKey]?.items || [])[0];
-      renderDetails(todayPrefer || null);
+      if (!elGrid.querySelector(".is-selected")) {
+        elDetails.innerHTML = `<div class="chcal-empty">Data analysed up to ${esc(fmtTime(payload.observed_until))}. Select a day.</div>`;
+      }
     }
 
-    toolbar.onclick = (ev) => {
+    overlay.querySelector(".chcal-toolbar").onclick = (ev) => {
       const b = ev.target.closest("[data-nav]");
       if (!b) return;
-      if (b.dataset.nav === "prev") m--;
-      else m++;
+      m += b.dataset.nav === "prev" ? -1 : 1;
       if (m < 0) { m = 11; y--; }
       if (m > 11) { m = 0; y++; }
       renderMonth();
     };
-
     await renderMonth();
+  }
+
+  function init() {
+    injectStyleOnce();
+    const overlay = ensureOverlay();
+    document.addEventListener("click", (ev) => {
+      if (ev.target.closest(`#${BTN_ID}, [data-chcal-open]`)) { ev.preventDefault(); openCalendar(overlay); }
+      if (ev.target.closest("[data-chcal-close]")) { ev.preventDefault(); setOpen(overlay, false); }
+    });
+    document.addEventListener("keydown", (ev) => {
+      if (ev.key === "Escape" && overlay.getAttribute("data-open") === "1") setOpen(overlay, false);
+    });
   }
 
   if (document.readyState === "loading") {

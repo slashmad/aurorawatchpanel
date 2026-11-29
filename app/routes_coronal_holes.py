@@ -1,558 +1,377 @@
 # routes_coronal_holes.py
+"""Coronal hole API backed by the AIA 211 analysis tables (see detect_coronal_hole.py).
+
+`/api/coronal_holes` and `/api/coronal_holes/calendar` keep the field names
+the AWP dashboard reads. The legacy 193 table `coronal_holes` is no longer read.
+"""
+from __future__ import annotations
+
+from calendar import monthrange
+from datetime import date, datetime, timedelta, timezone
 
 from fastapi import APIRouter, Query
+
 from utils import get_db
-from datetime import datetime, timezone, timedelta
-from calendar import monthrange
-from typing import List, Dict, Any, Optional
-import math
 
 router = APIRouter()
 
+OVERLAY_URL = "/data/images/coronal-holes/"
+SYNOPTIC_URL = "/data/images/Synoptic/"
+SOURCE_URL = "/data/images/SDO_211/"
+ROTATION_DAYS = 27.2753
+HSS_DELAY_DAYS = (2.0, 4.0)
+PREDICTION_ROTATIONS = 6
+PREDICTION_MIN_AREA = 0.003
+GEOEFFECTIVE_LAT = 35.0
+
+
+# ---------------------------------------------------------------------------
+# helpers
+# ---------------------------------------------------------------------------
+def _utc(dt: datetime | None) -> datetime | None:
+    if dt is None:
+        return None
+    return dt.replace(tzinfo=timezone.utc) if dt.tzinfo is None else dt.astimezone(timezone.utc)
+
+
+def _iso(dt: datetime | None) -> str | None:
+    dt = _utc(dt)
+    return dt.strftime("%Y-%m-%dT%H:%M:%SZ") if dt else None
+
+
+def _naive(dt: datetime) -> datetime:
+    return dt.astimezone(timezone.utc).replace(tzinfo=None) if dt.tzinfo else dt
+
+
+def _pct(v) -> float | None:
+    return round(float(v) * 100.0, 3) if v is not None else None
+
+
+def _num(v, nd=2):
+    return round(float(v), nd) if v is not None else None
+
+
+def _parse_at(s: str | None) -> datetime | None:
+    if not s:
+        return None
+    try:
+        return _utc(datetime.fromisoformat(s.replace("Z", "+00:00")))
+    except ValueError:
+        return None
+
+
+def _parse_day(s: str | None) -> date | None:
+    try:
+        return date.fromisoformat(s) if s else None
+    except ValueError:
+        return None
+
+
+def _month_bounds(month: str | None) -> tuple[datetime, datetime, str] | None:
+    now = datetime.now(timezone.utc)
+    try:
+        y, m = (map(int, month.split("-")) if month else (now.year, now.month))
+        first = datetime(y, m, 1, tzinfo=timezone.utc)
+    except (ValueError, TypeError):
+        return None
+    last = first + timedelta(days=monthrange(first.year, first.month)[1])
+    return first, last, f"{first.year:04d}-{first.month:02d}"
+
+
+def _hss(cm: datetime | None) -> tuple[str | None, str | None]:
+    cm = _utc(cm)
+    if cm is None:
+        return None, None
+    return _iso(cm + timedelta(days=HSS_DELAY_DAYS[0])), _iso(cm + timedelta(days=HSS_DELAY_DAYS[1]))
+
+
+def _query(sql: str, params: tuple = ()) -> list[dict]:
+    conn = get_db()
+    try:
+        with conn.cursor() as cur:
+            cur.execute(sql, params)
+            return list(cur.fetchall())
+    finally:
+        conn.close()
+
+
+def _frame_out(f: dict, now: datetime) -> dict:
+    ts = _utc(f["timestamp"])
+    return {
+        "id": f["id"],
+        "timestamp": _iso(ts),
+        "age_minutes": round((now - ts).total_seconds() / 60.0, 1) if ts else None,
+        "overlay_url": OVERLAY_URL + f["overlay_filename"] if f.get("overlay_filename") else None,
+        "source_url": SOURCE_URL + f["filename"] if f.get("filename") else None,
+        "quality": f.get("quality"),
+        "region_count": int(f.get("region_count") or 0),
+        "total_area_pct": _pct(f.get("total_area_frac")),
+        "cm_area_pct": _pct(f.get("cm_area_frac")),
+        "carrington_rotation": f.get("carrington_rotation"),
+        "l0_deg": _num(f.get("l0_deg")),
+        "b0_deg": _num(f.get("b0_deg")),
+        "hmi_timestamp": _iso(f.get("hmi_timestamp")),
+    }
+
+
+def _region_out(r: dict) -> dict:
+    return {
+        "label": r["label"],
+        "track_id": r.get("track_id"),
+        "swpc_number": r.get("swpc_number"),
+        "swpc_source": r.get("swpc_source"),
+        "swpc_polarity": r.get("swpc_polarity"),
+        "swpc_confidence": r.get("swpc_confidence"),
+        "previous_track_id": r.get("previous_track_id"),
+        "area_pct": _pct(r.get("area_frac")),
+        "area_1e9_km2": _num((r.get("area_km2") or 0) / 1e9, 1),
+        "lat_deg": _num(r.get("lat_deg"), 1),
+        "lon_deg": _num(r.get("lon_deg"), 1),
+        "carrington_lon": _num(r.get("carrington_lon"), 1),
+        "x_norm": _num(r.get("x_norm"), 4),
+        "y_norm": _num(r.get("y_norm"), 4),
+        "intensity_ratio": _num(r.get("intensity_ratio"), 3),
+        "polarity": r.get("polarity"),
+        "b_mean_g": _num(r.get("b_mean_g"), 2),
+        "b_abs_mean_g": _num(r.get("b_abs_mean_g"), 2),
+        "flux_mx": float(r["flux_mx"]) if r.get("flux_mx") is not None else None,
+        "flux_imbalance": _num(r.get("flux_imbalance"), 2),
+        # Prefer the track's estimate (taken from its most central view) over this frame's.
+        "cm_passage": _iso(r.get("track_cm_passage") or r.get("cm_passage")),
+        "hss_start": _hss(r.get("track_cm_passage"))[0] if r.get("track_cm_passage") else _iso(r.get("hss_start")),
+        "hss_end": _hss(r.get("track_cm_passage"))[1] if r.get("track_cm_passage") else _iso(r.get("hss_end")),
+        "track_polarity": r.get("track_polarity"),
+        "track_b_mean_g": _num(r.get("track_b_mean_g"), 2),
+        "geoeffective": bool(r.get("geoeffective")),
+    }
+
+
+def _track_out(t: dict) -> dict:
+    hss_start, hss_end = _hss(t.get("cm_passage"))
+    lat = t.get("lat_deg")
+    return {
+        "track_id": t["id"],
+        "swpc_number": t.get("swpc_number"),
+        "swpc_source": t.get("swpc_source"),
+        "swpc_polarity": t.get("swpc_polarity"),
+        "swpc_confidence": t.get("swpc_confidence"),
+        "previous_track_id": t.get("previous_track_id"),
+        "first_seen": _iso(t.get("first_seen")),
+        "last_seen": _iso(t.get("last_seen")),
+        "carrington_rotation": t.get("carrington_rotation"),
+        "carrington_lon": _num(t.get("carrington_lon"), 1),
+        "lat_deg": _num(lat, 1),
+        "max_area_pct": _pct(t.get("max_area_frac")),
+        "polarity": t.get("polarity"),
+        "b_mean_g": _num(t.get("b_mean_g"), 2),
+        "cm_passage": _iso(t.get("cm_passage")),
+        "hss_start": hss_start,
+        "hss_end": hss_end,
+        "geoeffective": lat is not None and abs(float(lat)) <= GEOEFFECTIVE_LAT,
+        "overlay_url": OVERLAY_URL + t["overlay_filename"] if t.get("overlay_filename") else None,
+    }
+
+
+TRACK_SELECT = """
+    SELECT t.id, t.first_seen, t.last_seen, t.carrington_rotation, t.carrington_lon, t.lat_deg, t.max_area_frac,
+           t.cm_passage, t.polarity, t.b_mean_g, t.previous_track_id, t.swpc_number, t.swpc_source,
+           t.swpc_polarity, t.swpc_confidence, f.overlay_filename
+    FROM coronal_hole_tracks t
+    LEFT JOIN coronal_hole_frames f ON f.id = t.best_frame_id
+"""
+
+
+# ---------------------------------------------------------------------------
+# endpoints
+# ---------------------------------------------------------------------------
+@router.get("/coronal_holes/latest")
+def latest_coronal_holes(at: str | None = None):
+    """Newest analysed frame at or before `at` (default now) with per-hole details."""
+    now = datetime.now(timezone.utc)
+    when = _parse_at(at) or now
+    frames = _query("""SELECT * FROM coronal_hole_frames WHERE timestamp <= %s
+                       ORDER BY timestamp DESC LIMIT 1""", (_naive(when),))
+    swpc = _query("""SELECT timestamp, filename, format FROM swpc_synoptic_maps WHERE timestamp <= %s
+                     ORDER BY timestamp DESC LIMIT 1""", (_naive(when),))
+    swpc_map = ({"timestamp": _iso(swpc[0]["timestamp"]), "url": SYNOPTIC_URL + swpc[0]["filename"],
+                 "format": swpc[0]["format"]} if swpc else None)
+    if not frames:
+        return {"frame": None, "regions": [], "prev": None, "next": None, "swpc_map": swpc_map}
+    f = frames[0]
+    regions = _query("""
+        SELECT r.*, t.swpc_number, t.swpc_source, t.swpc_polarity, t.swpc_confidence, t.previous_track_id,
+               t.cm_passage AS track_cm_passage, t.polarity AS track_polarity, t.b_mean_g AS track_b_mean_g
+        FROM coronal_hole_regions r LEFT JOIN coronal_hole_tracks t ON t.id = r.track_id
+        WHERE r.frame_id = %s ORDER BY r.area_frac DESC""", (f["id"],))
+    prev = _query("SELECT timestamp FROM coronal_hole_frames WHERE timestamp < %s ORDER BY timestamp DESC LIMIT 1",
+                  (f["timestamp"],))
+    nxt = _query("SELECT timestamp FROM coronal_hole_frames WHERE timestamp > %s ORDER BY timestamp ASC LIMIT 1",
+                 (f["timestamp"],))
+    return {
+        "frame": _frame_out(f, now),
+        "regions": [_region_out(r) for r in regions],
+        "prev": _iso(prev[0]["timestamp"]) if prev else None,
+        "next": _iso(nxt[0]["timestamp"]) if nxt else None,
+        "swpc_map": swpc_map,
+    }
+
+
 @router.get("/coronal_holes")
 def list_coronal_holes(
-    limit: int = Query(50, le=300),
+    limit: int = Query(50, ge=1, le=300),
     from_: str = Query(None, alias="from"),
     to: str = Query(None),
-    carrington: int = Query(None)
+    carrington: int = Query(None),
 ):
-    conn = get_db()
-    c = conn.cursor()
-    sql = "SELECT * FROM coronal_holes WHERE detected=1"
-    params = []
-    if from_:
-        sql += " AND DATE(timestamp) >= %s"
-        params.append(from_)
-    if to:
-        sql += " AND DATE(timestamp) <= %s"
-        params.append(to)
+    """Analysed frames, newest first (AWP card contract: timestamp, processed_filename, area_fraction, carrington)."""
+    sql = "SELECT * FROM coronal_hole_frames WHERE 1=1"
+    params: list = []
+    d_from, d_to = _parse_day(from_), _parse_day(to)
+    if d_from:
+        sql += " AND timestamp >= %s"
+        params.append(datetime(d_from.year, d_from.month, d_from.day))
+    if d_to:
+        sql += " AND timestamp < %s"
+        params.append(datetime(d_to.year, d_to.month, d_to.day) + timedelta(days=1))
     if carrington:
-        sql += " AND carrington = %s"
+        sql += " AND carrington_rotation = %s"
         params.append(carrington)
     sql += " ORDER BY timestamp DESC LIMIT %s"
     params.append(limit)
-    c.execute(sql, tuple(params))
-    rows = c.fetchall()
-    c.close()
-    conn.close()
-    return rows
+    out = []
+    for f in _query(sql, tuple(params)):
+        out.append({
+            "id": f["id"],
+            "timestamp": _iso(f["timestamp"]),
+            "filename": f.get("filename"),
+            "processed_filename": f.get("overlay_filename"),
+            "area_fraction": float(f["total_area_frac"]) if f.get("total_area_frac") is not None else None,
+            "cm_area_fraction": float(f["cm_area_frac"]) if f.get("cm_area_frac") is not None else None,
+            "carrington": f.get("carrington_rotation"),
+            "region_count": int(f.get("region_count") or 0),
+            "detected": int(f.get("region_count") or 0) > 0,
+            "quality": f.get("quality"),
+        })
+    return out
+
 
 @router.get("/coronal_hole_rotations")
 def list_rotations():
-    conn = get_db()
-    c = conn.cursor()
-    c.execute("SELECT DISTINCT carrington FROM coronal_holes WHERE detected=1 ORDER BY carrington DESC")
-    rotations = [r["carrington"] for r in c.fetchall()]
-    c.close()
-    conn.close()
-    return {"rotations": rotations}
-
-@router.get("/coronal_holes/unique_best")
-def unique_best(deg_limit: float = Query(60.0, ge=5.0, le=90.0), limit: int = Query(100, le=500)):
-    """
-    For each unique hole (mask_hash), pick the row with minimum ABS(lon_deg) as 'best frame'.
-    Also compute earth_facing_start/end as the min/max timestamp where ABS(lon_deg) <= deg_limit.
-    Returns full, unmodified SDO_193 filename for the best frame plus the calendar thumb you already store.
-    """
-    conn = get_db()
-    c = conn.cursor()
-
-    # 1) Find recent unique holes
-    c.execute("""
-        SELECT mask_hash
-        FROM coronal_holes
-        WHERE detected=1 AND mask_hash IS NOT NULL
-        GROUP BY mask_hash
-        ORDER BY MAX(timestamp) DESC
-        LIMIT ?
-    """, (limit,))
-    hashes = [row["mask_hash"] for row in c.fetchall()]
-    if not hashes:
-        c.close(); conn.close()
-        return {"items": []}
-
-    # 2) For each hash, pick best frame and earth-facing window
-    items = []
-    for h in hashes:
-        # Best frame (min |lon_deg|)
-        c.execute("""
-            SELECT *,
-                   ABS(lon_deg) AS abs_lon
-            FROM coronal_holes
-            WHERE detected=1 AND mask_hash=?
-                  AND lon_deg IS NOT NULL
-            ORDER BY abs_lon ASC, timestamp DESC
-            LIMIT 1
-        """, (h,))
-        best = c.fetchone()
-        if not best:
-            continue
-
-        # Earth-facing interval within this hole's life
-        # We consider all detections for this hash and pick min/max timestamp where |lon|<=deg_limit
-        c.execute("""
-            SELECT MIN(timestamp) AS start_ts, MAX(timestamp) AS end_ts
-            FROM coronal_holes
-            WHERE detected=1 AND mask_hash=?
-                  AND lon_deg IS NOT NULL
-                  AND ABS(lon_deg) <= ?
-        """, (h, deg_limit))
-        win = c.fetchone()
-        earth_start = win["start_ts"]
-        earth_end   = win["end_ts"]
-
-        items.append({
-            "mask_hash": h,
-            "best_timestamp": best["timestamp"],
-            "best_lon_deg": best["lon_deg"],
-            # full unmodified image for display:
-            "best_full_filename": best["filename"],   # you already store full SDO_193 here
-            # keep your existing thumb for calendar tiles:
-            "sdo_thumb": best.get("sdo_thumb") or best.get("processed_filename") or None,
-            "earth_facing_start": earth_start,
-            "earth_facing_end": earth_end,
-            "carrington": best["carrington"],
-        })
-
-    c.close()
-    conn.close()
-    return {"deg_limit": deg_limit, "items": items}
+    rows = _query("""SELECT DISTINCT carrington_rotation FROM coronal_hole_frames
+                     WHERE carrington_rotation IS NOT NULL ORDER BY carrington_rotation DESC""")
+    return {"rotations": [int(r["carrington_rotation"]) for r in rows]}
 
 
 @router.get("/coronal_holes/calendar")
-def coronal_hole_calendar(month: str = None, tz: str = "UTC"):
-    """
-    Returns per-day summary for a given month.
-    Query: month="YYYY-MM" (UTC). If not set, uses current UTC month.
-    Response:
-    {
-      "month": "2025-10",
-      "days": [
-        {"date":"2025-10-04","count":3,"max_area":0.226,"rotations":[2302],
-         "thumbs": ["/data/images/coronal-holes/2025/10/04/SDO_193_..._thumb.jpg", ...]}
-      ]
-    }
-    """
-    # Resolve month range (UTC)
-    now_utc = datetime.now(timezone.utc)
-    if month:
-        try:
-            y, m = map(int, month.split("-"))
-            first_day = datetime(y, m, 1, tzinfo=timezone.utc)
-        except Exception:
-            return {"error": "Invalid month format. Use YYYY-MM"}
-    else:
-        first_day = datetime(now_utc.year, now_utc.month, 1, tzinfo=timezone.utc)
-
-    _, ndays = monthrange(first_day.year, first_day.month)
-    start_ts = first_day
-    end_ts = datetime(first_day.year, first_day.month, ndays, 23, 59, 59, tzinfo=timezone.utc)
-
-    conn = get_db()
-    c = conn.cursor()
-
-    # Per-day aggregates
-    c.execute(
-        """
-        SELECT
-            DATE(timestamp) AS d,
-            COUNT(*) AS cnt,
-            MAX(area_fraction) AS max_area,
-            AVG(lon_deg) AS avg_lon_deg,
-            MAX(preview) AS preview,
-            GROUP_CONCAT(DISTINCT carrington ORDER BY carrington) AS rotations
-        FROM coronal_holes
-        WHERE detected=1 AND timestamp BETWEEN %s AND %s
-        GROUP BY d
-        ORDER BY d
-        """,
-        (start_ts, end_ts)
-    )
-    rows = c.fetchall()
-
-    result = []
-    for r in rows:
-        d = r["d"].strftime("%Y-%m-%d")
-        c.execute(
-            """
-            SELECT processed_filename
-            FROM coronal_holes
-            WHERE detected=1 AND DATE(timestamp)=%s AND processed_filename IS NOT NULL
-            ORDER BY area_fraction DESC, timestamp DESC
-            LIMIT 3
-            """,
-            (d,)
-        )
-        thumbs = []
-        for t in c.fetchall():
-            rel = t["processed_filename"]
-            if rel:
-                thumbs.append(f"/data/images/coronal-holes/{rel}")
-        rotations = []
-        if r["rotations"]:
-            rotations = [int(x) for x in r["rotations"].split(",") if x.strip().isdigit()]
-        result.append({
-            "date": d,
-            "count": int(r["cnt"]),
-            "max_area": float(r["max_area"]) if r["max_area"] is not None else None,
-            "avg_lon_deg": float(r["avg_lon_deg"]) if r["avg_lon_deg"] is not None else None,
-            "preview": int(r["preview"]) if r["preview"] is not None else 0,
-            "rotations": rotations,
-            "thumbs": thumbs
+def coronal_hole_calendar(month: str = None):
+    """Per-day summary for one UTC month (AWP reads days[].date and days[].count)."""
+    bounds = _month_bounds(month)
+    if bounds is None:
+        return {"error": "Invalid month format. Use YYYY-MM"}
+    first, last, key = bounds
+    rows = _query("""
+        SELECT DATE(timestamp) AS d, SUM(region_count > 0) AS cnt, COUNT(*) AS frames,
+               MAX(total_area_frac) AS max_area, MAX(cm_area_frac) AS max_cm
+        FROM coronal_hole_frames WHERE timestamp >= %s AND timestamp < %s AND quality <> 'dark'
+        GROUP BY DATE(timestamp) ORDER BY d""", (_naive(first), _naive(last)))
+    thumbs = _query("""
+        SELECT DATE(f.timestamp) AS d, f.overlay_filename
+        FROM coronal_hole_frames f
+        JOIN (SELECT DATE(timestamp) AS d, MAX(cm_area_frac) AS best FROM coronal_hole_frames
+              WHERE timestamp >= %s AND timestamp < %s AND quality <> 'dark' GROUP BY DATE(timestamp)) b
+          ON DATE(f.timestamp) = b.d AND f.cm_area_frac = b.best
+        WHERE f.timestamp >= %s AND f.timestamp < %s""",
+        (_naive(first), _naive(last), _naive(first), _naive(last)))
+    thumb_by_day: dict[str, str] = {}
+    for t in thumbs:
+        k = str(t["d"])[:10]
+        if t.get("overlay_filename") and k not in thumb_by_day:
+            thumb_by_day[k] = OVERLAY_URL + t["overlay_filename"]
+    tracks = _query(TRACK_SELECT + " WHERE t.cm_passage >= %s AND t.cm_passage < %s ORDER BY t.cm_passage",
+                    (_naive(first - timedelta(days=HSS_DELAY_DAYS[1])), _naive(last)))
+    cm_by_day: dict[str, list] = {}
+    hss_by_day: dict[str, list] = {}
+    for t in tracks:
+        item = _track_out(t)
+        cm = _utc(t["cm_passage"])
+        cm_by_day.setdefault(cm.strftime("%Y-%m-%d"), []).append(item)
+        d = (cm + timedelta(days=HSS_DELAY_DAYS[0])).date()
+        while d <= (cm + timedelta(days=HSS_DELAY_DAYS[1])).date():
+            hss_by_day.setdefault(d.isoformat(), []).append(item["track_id"])
+            d += timedelta(days=1)
+    stats = {str(r["d"])[:10]: r for r in rows}
+    month_days = {(first + timedelta(days=i)).strftime("%Y-%m-%d") for i in range((last - first).days)}
+    keys = sorted(month_days & (set(stats) | set(cm_by_day) | set(hss_by_day)))
+    days = []
+    for k in keys:
+        r = stats.get(k) or {}
+        days.append({
+            "date": k,
+            "count": int(r.get("cnt") or 0),
+            "frames": int(r.get("frames") or 0),
+            "max_area": float(r["max_area"]) if r.get("max_area") is not None else None,
+            "max_cm_area": float(r["max_cm"]) if r.get("max_cm") is not None else None,
+            "thumbs": [thumb_by_day[k]] if k in thumb_by_day else [],
+            "cm_passages": cm_by_day.get(k, []),
+            "hss_track_ids": hss_by_day.get(k, []),
         })
-    month_str = f"{first_day.year:04d}-{first_day.month:02d}"
-    return {"month": month_str, "days": result}
+    return {"month": key, "days": days}
+
 
 @router.get("/coronal_holes/grouped")
-def list_grouped_holes(
-    month: str = Query(None),
-    tolerance_days: int = 2,
-    tolerance_lon: float = 20.0,
-    tolerance_area: float = 0.5,
-    rotations: int = 6  # number of Carrington rotations to forecast
-):
+def list_grouped_holes(month: str = Query(None), rotations: int = Query(PREDICTION_ROTATIONS, ge=1, le=12)):
+    """Observed coronal holes (tracks) and recurrence predictions for one month.
+
+    Each observed hole carries its central-meridian passage and the usual
+    high-speed-stream window 2-4 days later. Predictions repeat a hole's
+    passage every 27.2753 days until a later rotation observed it again.
     """
-    Groups coronal holes by proximity in time, longitude, and area.
-    Query: month="YYYY-MM" (UTC). If not set, uses all available data.
-    Response: {groups: [...], predictions: [...]}
-    """
-
-    # ---- helpers ----
-    def to_utc(dt):
-        """Return timezone-aware UTC datetime for comparisons/serialization."""
-        if isinstance(dt, str):
-            try:
-                dt = datetime.strptime(dt, "%Y-%m-%d %H:%M:%S")
-            except Exception:
-                try:
-                    dt = datetime.fromisoformat(dt)
-                except Exception:
-                    return datetime.now(timezone.utc)
-        if isinstance(dt, datetime):
-            return dt.replace(tzinfo=timezone.utc) if dt.tzinfo is None else dt.astimezone(timezone.utc)
-        return datetime.now(timezone.utc)
-
-    def iso(dt):
-        return dt if isinstance(dt, str) else to_utc(dt).isoformat()
-
-    now_utc = datetime.now(timezone.utc)
-
-    # Optional month filter window (aware)
-    if month:
-        try:
-            y, m = map(int, month.split("-"))
-            first_day = datetime(y, m, 1, tzinfo=timezone.utc)
-            _, ndays = monthrange(y, m)
-            start_ts = first_day
-            end_ts = datetime(y, m, ndays, 23, 59, 59, tzinfo=timezone.utc)
-        except Exception:
-            return {"error": "Invalid month format. Use YYYY-MM"}
-    else:
-        start_ts = None
-        end_ts = None
-
-    conn = get_db()
-    c = conn.cursor()
-
-    # ---------- Fetch detected holes ----------
-    # KEY CHANGE: when month is provided, we look back far enough to allow predictions
-    # from earlier groups to land in the requested month.
-    rotation_period = 27.275  # days (synodic Carrington)
-    lookback_days = int(math.ceil(rotation_period * max(1, rotations))) + 5  # padding
-
-    sql = """
-        SELECT id, timestamp, filename, processed_filename, area_fraction, lon_deg, carrington
-        FROM coronal_holes
-        WHERE detected = 1
-    """
-    params = []
-    if start_ts and end_ts:
-        # Look back N rotations so earlier groups can generate predictions in this month.
-        sql += " AND timestamp BETWEEN %s AND %s"
-        params.extend([start_ts - timedelta(days=lookback_days), end_ts + timedelta(days=5)])
-    sql += " ORDER BY timestamp ASC"
-    c.execute(sql, tuple(params))
-    rows = c.fetchall()
-
-    groups = []
-    current_group = None
-
-    # ---------- Grouping ----------
-    for idx, r in enumerate(rows):
-        hole_data = {
-            "id": r["id"],
-            "timestamp": to_utc(r["timestamp"]),
-            "filename": r["filename"],
-            "processed_filename": r["processed_filename"],
-            "area_fraction": float(r["area_fraction"]) if r["area_fraction"] is not None else 0.0,
-            "lon_deg": float(r["lon_deg"]) if r["lon_deg"] is not None else 0.0,
-            "carrington": int(r["carrington"]) if r["carrington"] is not None else 0
-        }
-
-        if not groups:
-            current_group = {
-                "id": f"group_{hole_data['id']}",
-                "start_timestamp": hole_data["timestamp"],
-                "end_timestamp": hole_data["timestamp"],
-                "carrington": hole_data["carrington"],
-                "lon_deg": hole_data["lon_deg"],
-                "area_fraction": hole_data["area_fraction"],
-                "filenames": [hole_data["filename"]],
-                "processed_filenames": [hole_data["processed_filename"]] if hole_data["processed_filename"] else [],
-                "count": 1,
-                "members": [{
-                    "timestamp": hole_data["timestamp"],
-                    "lon_deg": hole_data["lon_deg"],
-                    "area_fraction": hole_data["area_fraction"],
-                    "processed_filename": hole_data["processed_filename"],
-                }],
-            }
-            groups.append(current_group)
-        else:
-            prev = rows[idx - 1]
-            last_hole = {
-                "timestamp": to_utc(prev["timestamp"]),
-                "lon_deg": float(prev["lon_deg"]) if prev["lon_deg"] is not None else 0.0,
-                "area_fraction": float(prev["area_fraction"]) if prev["area_fraction"] is not None else 0.0,
-                "carrington": int(prev["carrington"]) if prev["carrington"] is not None else 0
-            }
-            time_diff = (hole_data["timestamp"] - last_hole["timestamp"]).days
-            lon_diff = abs(hole_data["lon_deg"] - last_hole["lon_deg"])
-            area_base = max(last_hole["area_fraction"], 0.0001)
-            area_diff = abs(hole_data["area_fraction"] - last_hole["area_fraction"]) / area_base
-
-            if (time_diff <= tolerance_days and
-                lon_diff <= tolerance_lon and
-                area_diff <= tolerance_area and
-                hole_data["carrington"] == last_hole["carrington"]):
-                current_group["end_timestamp"] = hole_data["timestamp"]
-                current_group["lon_deg"] = (
-                    current_group["lon_deg"] * current_group["count"] + hole_data["lon_deg"]
-                ) / (current_group["count"] + 1)
-                current_group["area_fraction"] = (
-                    current_group["area_fraction"] * current_group["count"] + hole_data["area_fraction"]
-                ) / (current_group["count"] + 1)
-                current_group["filenames"].append(hole_data["filename"])
-                if hole_data["processed_filename"]:
-                    current_group["processed_filenames"].append(hole_data["processed_filename"])
-                current_group["count"] += 1
-                current_group.setdefault("members", []).append({
-                    "timestamp": hole_data["timestamp"],
-                    "lon_deg": hole_data["lon_deg"],
-                    "area_fraction": hole_data["area_fraction"],
-                    "processed_filename": hole_data["processed_filename"],
-                })
-            else:
-                current_group = {
-                    "id": f"group_{hole_data['id']}",
-                    "start_timestamp": hole_data["timestamp"],
-                    "end_timestamp": hole_data["timestamp"],
-                    "carrington": hole_data["carrington"],
-                    "lon_deg": hole_data["lon_deg"],
-                    "area_fraction": hole_data["area_fraction"],
-                    "filenames": [hole_data["filename"]],
-                    "processed_filenames": [hole_data["processed_filename"]] if hole_data["processed_filename"] else [],
-                    "count": 1,
-                    "members": [{
-                        "timestamp": hole_data["timestamp"],
-                        "lon_deg": hole_data["lon_deg"],
-                        "area_fraction": hole_data["area_fraction"],
-                        "processed_filename": hole_data["processed_filename"],
-                    }],
-                }
-                groups.append(current_group)
-
-    # ---------- Predictions: strictly forward, month-aware, multi-rotation ----------
-    decay_factor = 0.88       # per-rotation area decay
-    min_area = 0.005          # drop predictions below this area
+    bounds = _month_bounds(month)
+    if bounds is None:
+        return {"error": "Invalid month format. Use YYYY-MM"}
+    first, last, key = bounds
+    now = datetime.now(timezone.utc)
+    window_start = first - timedelta(days=HSS_DELAY_DAYS[1])
+    observed_rows = _query(TRACK_SELECT + """ WHERE t.cm_passage >= %s AND t.cm_passage < %s
+                           ORDER BY t.cm_passage""", (_naive(window_start), _naive(last)))
+    lookback = first - timedelta(days=ROTATION_DAYS * rotations + HSS_DELAY_DAYS[1])
+    base_rows = _query(TRACK_SELECT + """ WHERE t.cm_passage >= %s AND t.cm_passage < %s
+                       AND t.max_area_frac >= %s ORDER BY t.cm_passage""",
+                       (_naive(lookback), _naive(min(last, now)), PREDICTION_MIN_AREA))
+    successors = {r["previous_track_id"] for r in _query(
+        "SELECT previous_track_id FROM coronal_hole_tracks WHERE previous_track_id IS NOT NULL AND last_seen >= %s",
+        (_naive(lookback),))}
+    latest = _query("SELECT MAX(timestamp) AS ts FROM coronal_hole_frames")
+    observed_until = _utc(latest[0]["ts"]) if latest and latest[0]["ts"] else now
 
     predictions = []
-    for g in groups:
-        base_start = to_utc(g["start_timestamp"])
-        base_end = to_utc(g["end_timestamp"])
-        base_area = max(g["area_fraction"], 0.0)
-        base_lon = g["lon_deg"]
-        base_carr = g["carrington"]
-
-        for r in range(1, max(1, rotations) + 1):
-            start_pred = base_start + timedelta(days=rotation_period * r)
-            end_pred = base_end + timedelta(days=rotation_period * r)
-
-            if end_pred < now_utc:
-                continue  # only future-like windows
-
-            if start_ts and end_ts:
-                # keep only those overlapping selected month
-                if end_pred < start_ts or start_pred > end_ts:
-                    continue
-
-            area_pred = base_area * (decay_factor ** r)
-            if area_pred < min_area:
-                break
-
-            predictions.append({
-                "predicted": True,
-                "rotation_index": r,
-                "id": f"pred_{g['id']}_+{r}",
-                "ref_group_id": g["id"],
-                "ref_carrington": base_carr,
-                "ref_start_date": iso(base_start)[:10],
-                "start_timestamp": start_pred,
-                "end_timestamp": end_pred,
-                "carrington": base_carr + r,
-                "lon_deg": base_lon,
-                "area_fraction": area_pred,
-                "ref_filename": g["filenames"][-1],
-                "count": g["count"],
-                "confidence": max(0.2, 1.0 - 0.12 * r),
-            })
-
-    predictions.sort(key=lambda p: p["start_timestamp"])
-
-    c.close()
-    conn.close()
-
-    # ---------- best-centered thumb per group ----------
-    def member_sort_key(m):
-        earth_pref = 0 if (m.get("lon_deg") is not None and abs(m["lon_deg"]) <= 60.0) else 1
-        abs_lon = abs(m["lon_deg"]) if m.get("lon_deg") is not None else 999.0
-        area = m.get("area_fraction") or 0.0
-        ts_num = to_utc(m.get("timestamp")).timestamp()
-        return (earth_pref, abs_lon, -area, -ts_num)
-
-    for g in groups:
-        members = [m for m in (g.get("members") or []) if m.get("processed_filename")]
-        best = sorted(members, key=member_sort_key)[:1]
-        g["thumbs"] = [f"/data/images/coronal-holes/{best[0]['processed_filename']}"] if best else []
-        g["start_timestamp"] = iso(g["start_timestamp"])
-        g["end_timestamp"]   = iso(g["end_timestamp"])
-
-    ref_by_id = {g["id"]: g for g in groups}
-    for p in predictions:
-        ref = ref_by_id.get(p["ref_group_id"])
-        p["ref_thumb"] = (ref["thumbs"][-1] if ref and ref.get("thumbs") else None)
-        p["start_timestamp"] = iso(p["start_timestamp"])
-        p["end_timestamp"]   = iso(p["end_timestamp"])
-
-    return {"groups": groups, "predictions": predictions}
-
-
-@router.get("/coronal_holes/tracks")
-def coronal_hole_tracks(
-    deg_limit: float = Query(60.0, ge=5.0, le=90.0),
-    lat_band_deg: int = Query(5, ge=2, le=20),
-    max_rotation_gap: int = Query(2, ge=1, le=5),
-    max_items: int = Query(500, ge=50, le=5000)
-):
-    """
-    Build multi-rotation tracks by:
-    1) picking the 'best frame' per Carrington rotation (min ABS(lon_deg)),
-    2) grouping those by latitude band,
-    3) linking consecutive rotations within a small gap (e.g., +1 .. +max_rotation_gap).
-
-    Returns tracks with:
-      - members: (carrington, timestamp, filename, processed_filename, lon_deg, lat_deg)
-      - best_full_filename per member (the unmodified SDO 193 file)
-      - earth_facing_start/end per member's rotation (ABS(lon_deg) <= deg_limit)
-      - track 'lat_band'
-    """
-    conn = get_db()
-    c = conn.cursor()
-
-    # 1) Best frame per rotation
-    c.execute(f"""
-        SELECT t.carrington, t.timestamp, t.filename, t.processed_filename, t.lon_deg, t.lat_deg
-        FROM (
-            SELECT carrington,
-                   timestamp,
-                   filename,
-                   processed_filename,
-                   lon_deg,
-                   lat_deg,
-                   ABS(lon_deg) AS abs_lon,
-                   ROW_NUMBER() OVER (PARTITION BY carrington ORDER BY ABS(lon_deg) ASC, timestamp DESC) AS rn
-            FROM coronal_holes
-            WHERE detected = 1
-              AND lon_deg IS NOT NULL
-              AND lat_deg IS NOT NULL
-        ) AS t
-        WHERE t.rn = 1
-        ORDER BY t.carrington DESC
-        LIMIT %s
-    """, (max_items,))
-    best_rows = c.fetchall()
-    if not best_rows:
-        c.close(); conn.close()
-        return {"deg_limit": deg_limit, "tracks": []}
-
-    # 2) Compute earth-facing window per rotation (min/max timestamp within +/- deg_limit)
-    rotations = sorted({row["carrington"] for row in best_rows})
-    earth_win = {}
-    for rot in rotations:
-        c.execute("""
-            SELECT MIN(timestamp) AS start_ts, MAX(timestamp) AS end_ts
-            FROM coronal_holes
-            WHERE detected = 1
-              AND carrington = %s
-              AND lon_deg IS NOT NULL
-              AND ABS(lon_deg) <= %s
-        """, (rot, deg_limit))
-        w = c.fetchone()
-        earth_win[rot] = (w["start_ts"], w["end_ts"])
-
-    # 3) Bucket by latitude band and sort ascending by rotation
-    def band(lat):
-        # round to nearest band center (e.g., 5 deg bands)
-        return int(round(lat / float(lat_band_deg)) * lat_band_deg)
-
-    buckets = {}
-    for r in best_rows:
-        b = band(r["lat_deg"])
-        buckets.setdefault(b, []).append(r)
-
-    for b in buckets:
-        buckets[b].sort(key=lambda x: x["carrington"])
-
-    # 4) Build tracks within each bucket by linking near-consecutive rotations
-    tracks = []
-    for b, rows in buckets.items():
-        current = []
-        last_rot = None
-        for r in rows:
-            rot = r["carrington"]
-            if not current:
-                current = [r]
-                last_rot = rot
+    for t in base_rows:
+        if t["id"] in successors:
+            continue  # a later rotation already observed this hole; it predicts onward
+        cm = _utc(t["cm_passage"])
+        for k in range(1, rotations + 1):
+            pred = cm + timedelta(days=ROTATION_DAYS * k)
+            if pred <= observed_until:
                 continue
-            gap = rot - last_rot
-            if 1 <= gap <= max_rotation_gap:
-                current.append(r)
-                last_rot = rot
-            else:
-                if len(current) >= 2:
-                    tracks.append({"lat_band": b, "members": current})
-                current = [r]
-                last_rot = rot
-        if current and len(current) >= 2:
-            tracks.append({"lat_band": b, "members": current})
-
-    # 5) Enrich members with earth-facing windows
-    for t in tracks:
-        for m in t["members"]:
-            start_ts, end_ts = earth_win.get(m["carrington"], (None, None))
-            m["earth_facing_start"] = start_ts
-            m["earth_facing_end"] = end_ts
-            # explicitly name the full unmodified image for clarity
-            m["best_full_filename"] = m["filename"]
-            m["thumb"] = m["processed_filename"]
-
-    c.close()
-    conn.close()
-    # Order tracks by most recent member timestamp desc
-    tracks.sort(key=lambda T: T["members"][-1]["timestamp"], reverse=True)
+            if pred < window_start or pred >= last:
+                continue
+            hs, he = _hss(pred)
+            base = _track_out(t)
+            predictions.append({
+                **base,
+                "predicted": True,
+                "rotation_offset": k,
+                "ref_cm_passage": base["cm_passage"],
+                "cm_passage": _iso(pred),
+                "hss_start": hs,
+                "hss_end": he,
+                "confidence": round(max(0.2, 0.85 - 0.12 * (k - 1)), 2),
+            })
+    predictions.sort(key=lambda p: p["cm_passage"])
     return {
-        "deg_limit": deg_limit,
-        "lat_band_deg": lat_band_deg,
-        "max_rotation_gap": max_rotation_gap,
-        "tracks": tracks
+        "month": key,
+        "observed_until": _iso(observed_until),
+        "hss_delay_days": list(HSS_DELAY_DAYS),
+        "observed": [_track_out(t) for t in observed_rows],
+        "predictions": predictions,
     }
