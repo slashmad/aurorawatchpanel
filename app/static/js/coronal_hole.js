@@ -49,40 +49,91 @@ function holeName(r) {
   return `Hole ${r.label}`;
 }
 
+function fmtGauss(b) {
+  // One sign only, with a real minus: "+1.5 G", "−4.7 G".
+  const v = b.toFixed(1);
+  return `${b > 0 ? '+' : b < 0 ? '−' : ''}${v.replace('-', '')} G`;
+}
+
 function polarityChip(r) {
-  const pol = r.polarity === '+' || r.polarity === '-' ? r.polarity : (r.track_polarity || null);
-  const b = r.b_mean_g ?? r.track_b_mean_g;
-  if (pol !== '+' && pol !== '-') {
-    return `<span class="ch-pol ch-pol-mixed" title="No dominant polarity in the HMI magnetogram">mixed</span>`;
+  const pol = r.polarity === '+' || r.polarity === '-' ? r.polarity : null;
+  if (!pol) {
+    return '<span class="ch-pol ch-pol-mixed" title="No dominant polarity in the HMI magnetogram">mixed</span>';
   }
   const label = pol === '+' ? 'positive' : 'negative';
-  const value = b != null ? ` ${b > 0 ? '+' : ''}${b.toFixed(1)} G` : '';
-  return `<span class="ch-pol ch-pol-${pol === '+' ? 'pos' : 'neg'}" title="Mean radial field from SDO/HMI (${label} polarity)">${pol === '+' ? '+' : '−'}${esc(value)}</span>`;
+  const text = r.b_mean_g != null ? fmtGauss(r.b_mean_g) : (pol === '+' ? '+' : '−');
+  return `<span class="ch-pol ch-pol-${pol === '+' ? 'pos' : 'neg'}" title="Mean radial field from SDO/HMI (${label} polarity)">${esc(text)}</span>`;
+}
+
+function latitudeFlag(r) {
+  const lat = Math.abs(r.lat_deg ?? 0);
+  if (lat >= 60) {
+    return '<span class="ch-flag" title="Polar coronal hole: far from the solar equator, so its stream usually passes above or below Earth">polar</span>';
+  }
+  if (!r.geoeffective) {
+    return '<span class="ch-flag" title="High latitude (far from the solar equator): a stream from here usually misses Earth">high lat</span>';
+  }
+  return '';
+}
+
+// Fragments of one hole share a track; show them as one entry.
+function groupByTrack(regions) {
+  const groups = new Map();
+  for (const r of regions) {
+    const key = r.track_id != null ? `t${r.track_id}` : `l${r.label}`;
+    if (!groups.has(key)) groups.set(key, []);
+    groups.get(key).push(r);
+  }
+  return [...groups.values()].map(parts => {
+    if (parts.length === 1) return parts[0];
+    const main = parts.reduce((a, b) => ((b.area_pct ?? 0) > (a.area_pct ?? 0) ? b : a));
+    const area = parts.reduce((s, p) => s + (p.area_pct ?? 0), 0);
+    const w = (key) => {
+      const with_ = parts.filter(p => p[key] != null && p.area_pct);
+      const ws = with_.reduce((s, p) => s + p.area_pct, 0);
+      return ws ? with_.reduce((s, p) => s + p[key] * p.area_pct, 0) / ws : main[key];
+    };
+    const b = w('b_mean_g');
+    const signed = parts.filter(p => p.polarity === '+' || p.polarity === '-');
+    const pos = signed.filter(p => p.polarity === '+').reduce((s, p) => s + p.area_pct, 0);
+    const neg = signed.filter(p => p.polarity === '-').reduce((s, p) => s + p.area_pct, 0);
+    return {
+      ...main,
+      fragments: parts.length,
+      area_pct: area,
+      area_1e9_km2: Math.round(parts.reduce((s, p) => s + (p.area_1e9_km2 ?? 0), 0) * 10) / 10,
+      lat_deg: w('lat_deg'),
+      lon_deg: w('lon_deg'),
+      b_mean_g: b,
+      polarity: pos === neg ? main.polarity : (pos > neg ? '+' : '-'),
+      geoeffective: Math.abs(w('lat_deg') ?? 0) <= 35,
+    };
+  }).sort((a, b) => (b.area_pct ?? 0) - (a.area_pct ?? 0));
 }
 
 function regionRow(r, now) {
   const swpc = r.swpc_number != null
     ? `<span class="ch-src" title="SWPC number, ${r.swpc_source === 'manual' ? 'entered manually' : 'read from the synoptic map'}">SWPC${r.swpc_source === 'manual' ? '·m' : ''}</span>`
     : '';
-  const geo = r.geoeffective ? '' : '<span class="ch-flag" title="High latitude: a stream from here usually misses Earth">high lat</span>';
-  const hss = r.hss_start
-    ? `HSS ${fmtDay(r.hss_start)}–${fmtDay(r.hss_end)} <span class="ch-rel">(${esc(relDays(r.hss_start, now))})</span>`
-    : '';
+  const parts = r.fragments > 1 ? ` <span class="ch-rel" title="Detected as ${r.fragments} separate dark areas">(${r.fragments} parts)</span>` : '';
+  const items = [
+    `${esc(r.area_pct != null ? r.area_pct.toFixed(1) : '–')} % · ${esc(r.area_1e9_km2 ?? '–')}×10⁹ km² · ${esc(position(r))}`,
+    `CM passage ${esc(fmtUtc(r.cm_passage))} <span class="ch-rel">(${esc(relDays(r.cm_passage, now))})</span>`,
+  ];
+  if (r.hss_start) {
+    items.push(`HSS ${esc(fmtDay(r.hss_start))}–${esc(fmtDay(r.hss_end))} <span class="ch-rel">(${esc(relDays(r.hss_start, now))})</span>`);
+  }
   return `
-    <li class="ch-region" data-label="${esc(r.label)}">
+    <li class="ch-region" data-track="${esc(r.track_id ?? '')}">
       <div class="ch-region-head">
-        <b>${esc(holeName(r))}</b> ${swpc} ${polarityChip(r)} ${geo}
+        <b>${esc(holeName(r))}</b>${parts} ${swpc} ${polarityChip(r)} ${latitudeFlag(r)}
       </div>
-      <div class="ch-region-body">
-        ${esc(r.area_pct != null ? r.area_pct.toFixed(1) : '–')} % · ${esc(r.area_1e9_km2 ?? '–')}×10⁹ km² · ${esc(position(r))}
-        <br>CM passage ${esc(fmtUtc(r.cm_passage))} <span class="ch-rel">(${esc(relDays(r.cm_passage, now))})</span>
-        ${hss ? `<br>${hss}` : ''}
-      </div>
+      <div class="ch-region-body">${items.map(i => `<span class="ch-item">${i}</span>`).join('')}</div>
     </li>`;
 }
 
-function markers(regions) {
-  return regions.filter(r => r.x_norm != null && r.y_norm != null).map(r => {
+function markers(holes) {
+  return holes.filter(r => r.x_norm != null && r.y_norm != null).map(r => {
     const pol = r.polarity === '+' ? 'pos' : r.polarity === '-' ? 'neg' : 'mixed';
     return `<span class="ch-marker ch-marker-${pol}" style="left:${(r.x_norm * 100).toFixed(2)}%;top:${(r.y_norm * 100).toFixed(2)}%">${esc(holeName(r))}</span>`;
   }).join('');
@@ -98,7 +149,7 @@ function render(data) {
   }
   const now = Date.now();
   const stale = f.age_minutes != null && f.age_minutes > STALE_MINUTES && !state.at;
-  const regions = data.regions || [];
+  const regions = groupByTrack(data.regions || []);
   const qualityNote = f.quality === 'dark'
     ? '<div class="ch-warn">This frame is unusable (dark or missing data, e.g. an SDO eclipse); no holes were measured.</div>'
     : f.quality === 'suspect' ? '<div class="ch-warn">Unusually large dark area; check the image.</div>' : '';

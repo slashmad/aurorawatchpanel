@@ -2016,6 +2016,9 @@ span:hover > .rt-tooltip {
 #coronal-hole-card .ch-summary { font-size: 0.88em; color: #88e0d0; margin-top: 0.3em; }
 #coronal-hole-card .ch-regions { list-style: none; padding: 0; margin: 0.6em auto 0; max-width: 560px; text-align: left; }
 #coronal-hole-card .ch-region { border-top: 1px solid #1f3b52; padding: 0.4em 0.2em; font-size: 0.86em; line-height: 1.45; }
+#coronal-hole-card .ch-region-body { display: flex; flex-wrap: wrap; column-gap: 0.5em; }
+#coronal-hole-card .ch-item { white-space: nowrap; }
+#coronal-hole-card .ch-item + .ch-item::before { content: "|"; margin-right: 0.5em; opacity: 0.45; }
 #coronal-hole-card .ch-region-head { display: flex; flex-wrap: wrap; gap: 0.4em; align-items: center; }
 #coronal-hole-card .ch-pol { font-weight: 700; padding: 0 0.4em; border-radius: 0.5em; }
 #coronal-hole-card .ch-pol-pos { background: #7f1d1d; color: #fecaca; }

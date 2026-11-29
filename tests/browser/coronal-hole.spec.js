@@ -23,6 +23,13 @@ function latest({ ageMinutes = 23 } = {}) {
       { label: 2, track_id: 10, swpc_number: null, swpc_source: null, area_pct: 1.1, area_1e9_km2: 33.8,
         lat_deg: -22.4, lon_deg: -51.2, x_norm: 0.2, y_norm: 0.6, polarity: '-', b_mean_g: -5.47,
         cm_passage: iso(now + 3.9 * day), hss_start: iso(now + 5.9 * day), hss_end: iso(now + 7.9 * day), geoeffective: true },
+      // A second fragment of track 10 must merge into the same entry.
+      { label: 3, track_id: 10, swpc_number: null, swpc_source: null, area_pct: 0.4, area_1e9_km2: 11.8,
+        lat_deg: -6.0, lon_deg: -44.0, x_norm: 0.25, y_norm: 0.5, polarity: '-', b_mean_g: -1.3,
+        cm_passage: iso(now + 3.9 * day), hss_start: iso(now + 5.9 * day), hss_end: iso(now + 7.9 * day), geoeffective: true },
+      { label: 4, track_id: 11, swpc_number: null, swpc_source: null, area_pct: 0.3, area_1e9_km2: 8.9,
+        lat_deg: -64.7, lon_deg: 25.0, x_norm: 0.55, y_norm: 0.9, polarity: '+', b_mean_g: 5.1,
+        cm_passage: iso(now - 2 * day), hss_start: iso(now), hss_end: iso(now + 2 * day), geoeffective: false },
     ],
     prev: iso(ts - 600000), next: null,
     swpc_map: { timestamp: iso(now - day), url: '/data/images/Synoptic/test.jpg', format: 'filled' },
@@ -68,13 +75,19 @@ async function openDashboard(page, routes) {
 test('coronal hole card shows the latest 211 analysis with SWPC number, polarity and HSS window', async ({ page }) => {
   const requests = await openDashboard(page, { '/api/coronal_holes/latest': () => latest() });
   const card = page.locator('#coronal-hole-card');
-  await expect(card.locator('.ch-region')).toHaveCount(2);
+  await expect(card.locator('.ch-region')).toHaveCount(3);
   await expect(card.locator('.ch-region').first()).toContainText('CH 14');
-  await expect(card.locator('.ch-region').first()).toContainText('+ +2.3 G');
-  await expect(card.locator('.ch-region').nth(1)).toContainText('#10');
-  await expect(card.locator('.ch-region').nth(1)).toContainText('− -5.5 G');
+  await expect(card.locator('.ch-region').first().locator('.ch-pol')).toHaveText('+2.3 G');
+  // Two fragments of track 10: one entry, summed area, area-weighted field, one sign.
+  const merged = card.locator('.ch-region[data-track="10"]');
+  await expect(merged).toHaveCount(1);
+  await expect(merged).toContainText('(2 parts)');
+  await expect(merged).toContainText('1.5 %');
+  await expect(merged.locator('.ch-pol')).toHaveText('−4.4 G');
+  await expect(card.locator('.ch-region[data-track="11"] .ch-flag')).toHaveText('polar');
+  await expect(card.locator('.ch-region').first().locator('.ch-item')).toHaveCount(3);
   await expect(card.locator('.ch-region').first()).toContainText('HSS');
-  await expect(card.locator('.ch-marker')).toHaveCount(2);
+  await expect(card.locator('.ch-marker')).toHaveCount(3);
   await expect(card.locator('.ch-meta')).toContainText('23 min old');
   await expect(card.locator('.ch-meta')).not.toHaveClass(/is-stale/);
   await expect(card.locator('.ch-foot a')).toHaveAttribute('href', '/data/images/Synoptic/test.jpg');
