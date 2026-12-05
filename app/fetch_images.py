@@ -24,6 +24,9 @@ from image_labels import draw_label, label_text
 IMAGE_ROOT = Path(os.getenv("AURORA_IMAGE_ROOT", "/app/data/images"))
 
 STATE_PATH = IMAGE_ROOT / ".sdo_hv_state.json"
+# fetch_timelapse.py turns each finished day into <root>/<key>/YYYY/MM/<key>_YYYYMMDD.mp4 and
+# deletes that day's frames. Backfills never download an archived day again.
+TIMELAPSE_ROOT = Path(os.getenv("AURORA_TIMELAPSE_ROOT", "/app/data/suvi-timelapse"))
 
 # Parallellism
 FETCH_WORKERS = int(os.getenv("SDO_FETCH_WORKERS", "8"))
@@ -408,6 +411,11 @@ def existing_minutes(key: str, start: datetime, end: datetime) -> set[str]:
     return out
 
 
+def timelapse_exists(key: str, day) -> bool:
+    """True when the day is archived as a timelapse video (its frames were deleted on purpose)."""
+    return (TIMELAPSE_ROOT / key / f"{day:%Y}" / f"{day:%m}" / f"{key}_{day:%Y%m%d}.mp4").exists()
+
+
 def _minute_covered(t: datetime, have: set[str], tolerance_min: int) -> bool:
     for k in range(-tolerance_min, tolerance_min + 1):
         if (t + timedelta(minutes=k)).strftime("%Y%m%dT%H%M") in have:
@@ -424,10 +432,15 @@ def backfill_range(key: str, source_id: int, start_dt: datetime, end_dt: datetim
         end_dt = end_dt.replace(tzinfo=timezone.utc)
     tol = max(1, step_minutes // 2) if tolerance_min is None else tolerance_min
     have = existing_minutes(key, start_dt, end_dt)
-    seen_ids, saved, requested = set(), 0, 0
+    seen_ids, saved, requested, archived = set(), 0, 0, 0
     t = start_dt
     while t <= end_dt:
         if _minute_covered(t, have, tol):
+            t += timedelta(minutes=step_minutes)
+            continue
+        # Checked per step: the timelapse job may archive the day while this backfill runs.
+        if timelapse_exists(key, t.date()):
+            archived += 1
             t += timedelta(minutes=step_minutes)
             continue
         try:
@@ -444,7 +457,8 @@ def backfill_range(key: str, source_id: int, start_dt: datetime, end_dt: datetim
             log(f"{key}: backfill fel {t.isoformat()}: {e}")
         t += timedelta(minutes=step_minutes)
     log(f"{key}: backfill {start_dt:%Y-%m-%d %H:%M} → {end_dt:%Y-%m-%d %H:%M} UTC: "
-        f"{requested} förfrågningar, {saved} nya bilder")
+        f"{requested} förfrågningar, {saved} nya bilder"
+        + (f", {archived} minuter hoppades över (dagen finns som timelapse)" if archived else ""))
     return saved
 
 

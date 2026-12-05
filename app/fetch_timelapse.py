@@ -1,7 +1,10 @@
 # app/fetch_timelapse.py
 
+import json
+import os
 import subprocess
-from datetime import date, datetime
+import time
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from utils import log
 import sys
@@ -9,6 +12,37 @@ import sys
 # Sökvägar
 IMAGE_ROOT = Path("data/images")
 VIDEO_ROOT = Path("data/suvi-timelapse")
+# fetch_images records the UTC date of its daily backfill run here; the run on day D+1
+# fills day D. Making D's video earlier would delete frames the backfill still downloads.
+STATE_PATH = IMAGE_ROOT / ".sdo_hv_state.json"
+WAIT_HOURS = float(os.getenv("TIMELAPSE_WAIT_HOURS", "12"))
+WAIT_POLL_SECONDS = 300
+
+
+def daily_backfill_done(day, today=None):
+    """True when fetch_images has finished backfilling `day` (or there is nothing to wait for)."""
+    today = today or datetime.now(timezone.utc).date()
+    if day + timedelta(days=1) < today:
+        return True                      # an older day: its backfill ran long ago
+    try:
+        done = json.loads(STATE_PATH.read_text(encoding="utf-8")).get("daily.backfill_ymd")
+    except (OSError, ValueError):
+        return True                      # no fetch_images state to wait for
+    return not done or done >= (day + timedelta(days=1)).strftime("%Y%m%d")
+
+
+def wait_for_daily_backfill(day, sleep=time.sleep, clock=time.monotonic):
+    deadline = clock() + WAIT_HOURS * 3600
+    if daily_backfill_done(day):
+        return True
+    log(f"Waiting for the SDO daily backfill of {day} before making videos (up to {WAIT_HOURS:g} h)")
+    while not daily_backfill_done(day):
+        if clock() >= deadline:
+            log(f"Daily backfill of {day} not finished after {WAIT_HOURS:g} h; making videos anyway")
+            return False
+        sleep(WAIT_POLL_SECONDS)
+    log(f"Daily backfill of {day} finished")
+    return True
 
 def generate_timelapse_for_date(date: date, image_dir: Path, video_dir: Path, image_prefix: str, ffmpeg_image: str = "jrottenberg/ffmpeg:4.4-ubuntu") -> Path:
     date_str = date.strftime("%Y%m%d")
@@ -80,6 +114,9 @@ if __name__ == '__main__':
         types = [sys.argv[2]]
     else:
         types = get_all_image_types()
+
+    if any(t.startswith("SDO_") for t in types):
+        wait_for_daily_backfill(date_obj)
 
     for img_type in types:
         image_dir = IMAGE_ROOT / img_type
