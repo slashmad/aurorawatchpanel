@@ -27,6 +27,7 @@ from pathlib import Path
 import cv2
 import numpy as np
 
+import coronal_hole_footprint as fp
 from coronal_hole_detection import solar_ephemeris
 
 SYNOPTIC_DIR = Path(os.getenv("AURORA_IMAGE_ROOT", "/app/data/images")) / "Synoptic"
@@ -44,6 +45,7 @@ class SwpcHole:
     x: float          # normalised disk coordinates, solar north up, west positive
     y: float
     disk_frac: float
+    footprint: np.ndarray | None = None   # Carrington grid of the whole drawn area
 
 
 @dataclass
@@ -149,22 +151,39 @@ def parse_map(path: Path, when: datetime | None = None, ocr=ocr_blob_label) -> S
     for mask, frac, (bx, by) in filled_blobs(gray, disk):
         text = ocr(gray, mask)
         number, polarity, confidence = parse_label(text)
-        holes.append(SwpcHole(number, polarity, confidence, text[:64], (bx - cx) / r, (cy - by) / r, float(frac)))
+        holes.append(SwpcHole(number, polarity, confidence, text[:64], (bx - cx) / r, (cy - by) / r, float(frac),
+                              blob_footprint(mask, disk, when)))
     return SwpcMap(when, path.name, "filled" if holes else "handdrawn", disk, holes)
 
 
-def hole_position(hole: SwpcHole, when: datetime) -> tuple[float, float, float, float]:
-    """(lat, central-meridian lon, Carrington lon, hemisphere area fraction) at `when`.
+def _heliographic(x, y, when: datetime):
+    """Normalised disk x (west) and y (north) to (lat, central-meridian lon, Carrington lon).
 
     The drawing is oriented with solar north up (verified against AIA 211 on 2026-11-27/28).
     """
     eph = solar_ephemeris(when)
-    rho2 = min(hole.x * hole.x + hole.y * hole.y, 0.999)
-    z = math.sqrt(1.0 - rho2)
+    x = np.asarray(x, dtype=np.float64)
+    y = np.asarray(y, dtype=np.float64)
+    rho2 = np.minimum(x * x + y * y, 0.999)
+    z = np.sqrt(1.0 - rho2)
     b0 = math.radians(eph["b0"])
-    lat = math.degrees(math.asin(max(-1.0, min(1.0, hole.y * math.cos(b0) + z * math.sin(b0)))))
-    lon = math.degrees(math.atan2(hole.x, z * math.cos(b0) - hole.y * math.sin(b0)))
-    return lat, lon, (eph["l0"] + lon) % 360.0, hole.disk_frac / (2.0 * max(z, 0.3))
+    lat = np.degrees(np.arcsin(np.clip(y * math.cos(b0) + z * math.sin(b0), -1.0, 1.0)))
+    lon = np.degrees(np.arctan2(x, z * math.cos(b0) - y * math.sin(b0)))
+    return lat, lon, (eph["l0"] + lon) % 360.0, z
+
+
+def blob_footprint(mask: np.ndarray, disk: tuple[float, float, float], when: datetime) -> np.ndarray:
+    cx, cy, r = disk
+    ys, xs = np.nonzero(mask)
+    step = max(1, xs.size // 200_000)      # a dense sample is plenty for 2-degree cells
+    lat, _, carr, _ = _heliographic((xs[::step] - cx) / r, (cy - ys[::step]) / r, when)
+    return fp.close(fp.grid_from_latlon(lat, carr))
+
+
+def hole_position(hole: SwpcHole, when: datetime) -> tuple[float, float, float, float]:
+    """(lat, central-meridian lon, Carrington lon, hemisphere area fraction) of the label centroid."""
+    lat, lon, carr, z = _heliographic(hole.x, hole.y, when)
+    return float(lat), float(lon), float(carr), hole.disk_frac / (2.0 * max(float(z), 0.3))
 
 
 def store_map(conn, smap: SwpcMap) -> int:
@@ -188,10 +207,10 @@ def store_map(conn, smap: SwpcMap) -> int:
         for h in smap.holes:
             lat, lon, carr, area = hole_position(h, smap.timestamp)
             cur.execute("""INSERT INTO swpc_synoptic_holes (map_id, timestamp, source, number, polarity, confidence,
-                           ocr_text, lat_deg, lon_deg, carrington_lon, area_frac)
-                           VALUES (%s,%s,'auto',%s,%s,%s,%s,%s,%s,%s,%s)""",
+                           ocr_text, lat_deg, lon_deg, carrington_lon, area_frac, footprint)
+                           VALUES (%s,%s,'auto',%s,%s,%s,%s,%s,%s,%s,%s,%s)""",
                         (map_id, naive_utc(smap.timestamp), h.number, h.polarity, h.confidence, h.ocr_text,
-                         lat, lon, carr, area))
+                         lat, lon, carr, area, fp.encode(h.footprint)))
     return map_id
 
 

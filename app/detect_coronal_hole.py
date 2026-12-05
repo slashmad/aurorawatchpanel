@@ -90,7 +90,8 @@ def process_file(conn, path: Path, *, use_hmi: bool = True, min_interval_min: fl
     frame_id, region_ids = store.save_frame(conn, det, path.name, overlay, hmi_ts)
     if track and det.quality != "dark" and det.regions:
         obs = [RegionObs(key=rid, carrington_lon=r.carrington_lon, lat_deg=r.lat_deg, lon_deg=r.lon_deg,
-                         area_frac=r.area_frac, cm_passage=r.cm_passage, polarity=r.polarity, b_mean_g=r.b_mean_g)
+                         area_frac=r.area_frac, cm_passage=r.cm_passage, polarity=r.polarity, b_mean_g=r.b_mean_g,
+                         footprint=r.footprint)
                for rid, r in zip(region_ids, det.regions)]
         store.track_frame(conn, frame_id, ts, det.carrington_rotation, obs)
         store.link_swpc(conn, ts - timedelta(days=5))

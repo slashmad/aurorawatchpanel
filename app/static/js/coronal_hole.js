@@ -76,11 +76,14 @@ function latitudeFlag(r) {
   return '';
 }
 
-// Fragments of one hole share a track; show them as one entry.
+const DAY_MS = 86400000;
+const HSS_DAYS = [2, 4];
+
+// Fragments of one hole share a track (or at least its SWPC number); show them as one entry.
 function groupByTrack(regions) {
   const groups = new Map();
   for (const r of regions) {
-    const key = r.track_id != null ? `t${r.track_id}` : `l${r.label}`;
+    const key = r.swpc_number != null ? `s${r.swpc_number}` : r.track_id != null ? `t${r.track_id}` : `l${r.label}`;
     if (!groups.has(key)) groups.set(key, []);
     groups.get(key).push(r);
   }
@@ -97,8 +100,18 @@ function groupByTrack(regions) {
     const signed = parts.filter(p => p.polarity === '+' || p.polarity === '-');
     const pos = signed.filter(p => p.polarity === '+').reduce((s, p) => s + p.area_pct, 0);
     const neg = signed.filter(p => p.polarity === '-').reduce((s, p) => s + p.area_pct, 0);
+    // A long hole crosses the central meridian over several days: show the span of its parts.
+    const cms = parts.map(p => Date.parse(p.part_cm_passage ?? p.cm_passage)).filter(Number.isFinite);
+    const span = cms.length ? { from: Math.min(...cms), to: Math.max(...cms) } : null;
+    const range = span && span.to - span.from > DAY_MS / 2 ? {
+      cm_from: new Date(span.from).toISOString(),
+      cm_to: new Date(span.to).toISOString(),
+      hss_start: new Date(span.from + HSS_DAYS[0] * DAY_MS).toISOString(),
+      hss_end: new Date(span.to + HSS_DAYS[1] * DAY_MS).toISOString(),
+    } : {};
     return {
       ...main,
+      ...range,
       fragments: parts.length,
       area_pct: area,
       area_1e9_km2: Math.round(parts.reduce((s, p) => s + (p.area_1e9_km2 ?? 0), 0) * 10) / 10,
@@ -111,6 +124,14 @@ function groupByTrack(regions) {
   }).sort((a, b) => (b.area_pct ?? 0) - (a.area_pct ?? 0));
 }
 
+// "now" while `now` lies inside the span, otherwise the distance to its nearer end.
+function relSpan(from, to, now) {
+  const a = Date.parse(from);
+  const b = Date.parse(to);
+  if (now >= a && now <= b) return 'now';
+  return relDays(now < a ? from : to, now);
+}
+
 function regionRow(r, now) {
   const swpc = r.swpc_number != null
     ? `<span class="ch-src" title="SWPC number, ${r.swpc_source === 'manual' ? 'entered manually' : 'read from the synoptic map'}">SWPC${r.swpc_source === 'manual' ? '·m' : ''}</span>`
@@ -118,10 +139,13 @@ function regionRow(r, now) {
   const parts = r.fragments > 1 ? ` <span class="ch-rel" title="Detected as ${r.fragments} separate dark areas">(${r.fragments} parts)</span>` : '';
   const items = [
     `${esc(r.area_pct != null ? r.area_pct.toFixed(1) : '–')} % · ${esc(r.area_1e9_km2 ?? '–')}×10⁹ km² · ${esc(position(r))}`,
-    `CM passage ${esc(fmtUtc(r.cm_passage))} <span class="ch-rel">(${esc(relDays(r.cm_passage, now))})</span>`,
+    r.cm_from
+      ? `CM passage ${esc(fmtDay(r.cm_from))}–${esc(fmtDay(r.cm_to))} <span class="ch-rel">(${esc(relSpan(r.cm_from, r.cm_to, now))})</span>`
+      : `CM passage ${esc(fmtUtc(r.cm_passage))} <span class="ch-rel">(${esc(relDays(r.cm_passage, now))})</span>`,
   ];
   if (r.hss_start) {
-    items.push(`HSS ${esc(fmtDay(r.hss_start))}–${esc(fmtDay(r.hss_end))} <span class="ch-rel">(${esc(relDays(r.hss_start, now))})</span>`);
+    const rel = r.cm_from ? relSpan(r.hss_start, r.hss_end, now) : relDays(r.hss_start, now);
+    items.push(`HSS ${esc(fmtDay(r.hss_start))}–${esc(fmtDay(r.hss_end))} <span class="ch-rel">(${esc(rel)})</span>`);
   }
   return `
     <li class="ch-region" data-track="${esc(r.track_id ?? '')}">
@@ -159,7 +183,7 @@ function render(data) {
   content.innerHTML = `
     <div class="ch-image-box">
       <img id="ch-img" src="${esc(f.overlay_url || '')}" alt="SDO/AIA 211 with detected coronal holes" loading="lazy">
-      ${markers(regions)}
+      ${markers(data.regions || [])}
     </div>
     <div class="ch-meta ${stale ? 'is-stale' : ''}">
       SDO/AIA 211 · <span id="ch-img-info">${esc(fmtUtc(f.timestamp))}</span>

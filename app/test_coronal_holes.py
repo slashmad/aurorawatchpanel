@@ -12,12 +12,19 @@ import numpy as np
 from PIL import Image
 
 import coronal_hole_detection as chd
+import coronal_hole_footprint as fp
 import coronal_hole_swpc as swpc
 import coronal_hole_tracking as trk
 import fetch_images
 from image_labels import draw_label, label_text
 
 UTC = timezone.utc
+
+
+def box(lat0, lat1, lon0, lon1):
+    """Footprint of a lat/Carrington-lon box (lon may wrap past 360)."""
+    lat, lon = np.meshgrid(np.arange(lat0, lat1, 0.5), np.arange(lon0, lon1, 0.5))
+    return fp.grid_from_latlon(lat, lon % 360.0)
 
 
 def synthetic_disk(size=1024, holes=(), disk_level=120, r_ratio=0.40):
@@ -122,10 +129,35 @@ class DetectionTest(unittest.TestCase):
         self.assertAlmostEqual(by_lon[1].b_mean_g, 5.0, delta=0.6)
         self.assertGreater(by_lon[1].flux_imbalance, 0.9)
 
+    def test_region_footprint_covers_its_carrington_position(self):
+        img, _ = synthetic_disk(holes=[(0.3, -0.2, 0.1)])
+        reg = chd.detect(img, self.when, use_ephemeris_radius=False).regions[0]
+        self.assertGreater(fp.cells(reg.footprint), 20)
+        centre = fp.grid_from_latlon([reg.lat_deg], [reg.carrington_lon])
+        self.assertEqual(fp.overlap(centre, reg.footprint), 1)
+        self.assertNotIn("footprint", reg.as_dict())
+
     def test_overlay_render_keeps_size(self):
         img, _ = synthetic_disk(holes=[(0.0, 0.0, 0.12)])
         det = chd.detect(img, self.when, use_ephemeris_radius=False)
         self.assertEqual(chd.render_overlay(img, det, 300).shape, (300, 300, 3))
+
+
+class FootprintTest(unittest.TestCase):
+    def test_encode_round_trip_and_longitude_wrap(self):
+        g = box(-20, -10, 350, 370)              # crosses Carrington longitude 0
+        self.assertTrue(g[:, 0].any() and g[:, -1].any())
+        self.assertTrue(np.array_equal(fp.decode(fp.encode(g)), g))
+        self.assertIsNone(fp.encode(fp.empty_grid()))
+        self.assertIsNone(fp.decode("garbage"))
+        grown = fp.dilate(box(0, 2, 0, 2), 1)
+        self.assertTrue(grown[fp.LAT_CELLS // 2, -1])  # wraps to 358-360
+        self.assertEqual(fp.cells(grown), 9)
+
+    def test_disc_matches_the_cap_radius(self):
+        d = fp.disc(0.0, 100.0, 10.0)
+        self.assertEqual(fp.overlap(d, fp.grid_from_latlon([0.0], [100.0])), 1)
+        self.assertEqual(fp.overlap(d, fp.grid_from_latlon([0.0], [115.0])), 0)
 
 
 class TrackingTest(unittest.TestCase):
@@ -155,6 +187,51 @@ class TrackingTest(unittest.TestCase):
         self.assertTrue(all(frag.tracks[a.track_index].id == 9 for a in frag.assignments))
         late = trk.assign_regions([self.obs(4, 300.0)], base.tracks, self.t0 + timedelta(days=5))
         self.assertIsNone(late.tracks[late.assignments[0].track_index].id)
+
+    def fobs(self, key, grid, area=0.02):
+        lat_idx, lon_idx = np.nonzero(grid)
+        lat = float(np.mean(-90 + fp.CELL_DEG * (lat_idx + 0.5)))
+        carr = chd.circular_mean_deg(fp.CELL_DEG * (lon_idx + 0.5), np.ones(lon_idx.size))
+        return trk.RegionObs(key=key, carrington_lon=carr, lat_deg=lat, lon_deg=0.0, area_frac=area,
+                             cm_passage=self.t0, polarity="-", b_mean_g=-4.0, footprint=grid)
+
+    def test_a_hole_keeps_its_track_while_it_grows_and_splits(self):
+        # CH 15 in Nov-Dec 2026: the core stayed put while a long band appeared east of it,
+        # moving the centroid by more than 30 deg; later the band and the core separated.
+        core = box(-20, -10, 185, 215)
+        first = trk.assign_regions([self.fobs(1, core)], [], self.t0)
+        first.tracks[0].id = 33
+        grown = core | box(-35, -20, 130, 200)
+        t1 = self.t0 + timedelta(hours=12)
+        nxt = trk.assign_regions([self.fobs(2, grown, 0.045)], first.tracks, t1)
+        self.assertEqual(nxt.tracks[nxt.assignments[0].track_index].id, 33)
+        self.assertGreater(abs(nxt.tracks[0].carrington_lon - 200.0), 15.0)
+        split = trk.assign_regions([self.fobs(3, box(-35, -25, 130, 180), 0.028), self.fobs(4, core, 0.014)],
+                                   nxt.tracks, t1 + timedelta(hours=12))
+        self.assertEqual({split.tracks[a.track_index].id for a in split.assignments}, {33})
+        # A separate hole far away still starts its own track.
+        other = trk.assign_regions([self.fobs(5, box(30, 40, 60, 80))], split.tracks, t1 + timedelta(hours=13))
+        self.assertIsNone(other.tracks[other.assignments[0].track_index].id)
+
+    def test_a_region_covering_two_tracks_merges_them_into_the_numbered_one(self):
+        west, east = box(-20, -10, 190, 210), box(-20, -10, 150, 170)
+        first = trk.assign_regions([self.fobs(1, west), self.fobs(2, east)], [], self.t0)
+        a, b = sorted(first.tracks, key=lambda t: t.carrington_lon)
+        a.id, b.id, b.swpc_number = 7, 8, 15   # east=7, west=8 (numbered)
+        joined = trk.assign_regions([self.fobs(3, box(-20, -10, 150, 210), 0.04)], first.tracks,
+                                    self.t0 + timedelta(hours=6))
+        winner = joined.tracks[joined.assignments[0].track_index]
+        self.assertEqual((winner.id, winner.swpc_number), (8, 15))
+        self.assertEqual([(joined.tracks[lo].id, joined.tracks[w].id) for lo, w in joined.merges], [(7, 8)])
+
+    def test_swpc_area_names_every_track_inside_it(self):
+        when = self.t0 + timedelta(days=1)
+        parts = [box(-20, -10, 185, 215), box(-35, -25, 130, 180), box(4, 12, 170, 182), box(40, 50, 60, 80)]
+        tracks = [trk.TrackState(id=i, first_seen=self.t0, last_seen=when, carrington_lon=0.0, lat_deg=0.0,
+                                 area_frac=0.01, footprint=g) for i, g in enumerate(parts, start=1)]
+        area = box(-35, -8, 128, 216) | box(-10, 12, 168, 184)
+        self.assertEqual([t.id for t in trk.swpc_footprint_matches(area, when, tracks)], [1, 2, 3])
+        self.assertEqual(trk.swpc_footprint_matches(area, when + timedelta(days=5), tracks), [])
 
     def test_recurrence_links_the_previous_rotation(self):
         old = trk.TrackState(id=42, first_seen=self.t0 - timedelta(days=40), last_seen=self.t0 - timedelta(days=14),
@@ -196,6 +273,9 @@ class SwpcTest(unittest.TestCase):
         self.assertAlmostEqual(lon, math.degrees(math.asin(0.7)), delta=3)
         self.assertAlmostEqual(lat, 0.0, delta=3)
         self.assertAlmostEqual(carr, (255.0 + lon) % 360, delta=3)
+        # The footprint covers the whole drawn area: about +-16 deg in latitude around the equator.
+        self.assertEqual(fp.overlap(h.footprint, fp.grid_from_latlon([0.0, 12.0, -12.0], [carr] * 3)), 3)
+        self.assertEqual(fp.overlap(h.footprint, fp.grid_from_latlon([30.0], [carr])), 0)
 
     def test_hand_drawn_map_has_no_filled_holes(self):
         img = np.full((1300, 1800), 240, np.uint8)
@@ -232,7 +312,8 @@ class FetchImagesTest(unittest.TestCase):
         patches = [mock.patch.object(fetch_images, "IMAGE_ROOT", self.root),
                    mock.patch.dict(fetch_images._LAST_SOURCE_HASH, clear=True),
                    mock.patch.dict(fetch_images._LAST_THUMB, clear=True),
-                   mock.patch.object(fetch_images, "_THUMBS_SWEPT", set())]
+                   mock.patch.object(fetch_images, "_THUMBS_SWEPT", set()),
+                   mock.patch.object(fetch_images, "TIMELAPSE_ROOT", Path(self.tmp.name) / "suvi-timelapse")]
         for p in patches:
             p.start()
             self.addCleanup(p.stop)
@@ -282,6 +363,20 @@ class FetchImagesTest(unittest.TestCase):
                                                 datetime(2026, 11, 27, 10, 59, tzinfo=UTC), 1, tolerance_min=0)
         self.assertEqual([t.minute for t in calls], [20, 21])
         self.assertEqual(saved, 2)
+
+    def test_backfill_never_downloads_a_day_archived_as_timelapse(self):
+        video = self.root / "suvi-timelapse" / "SDO_211" / "2026" / "11" / "SDO_211_20261128.mp4"
+        video.parent.mkdir(parents=True)
+        video.write_bytes(b"mp4")
+        with mock.patch.object(fetch_images, "hv_get_closest_image") as closest:
+            saved = fetch_images.backfill_range("SDO_211", 18, datetime(2026, 11, 28, 0, 0, tzinfo=UTC),
+                                                datetime(2026, 11, 28, 23, 59, tzinfo=UTC), 1)
+        self.assertEqual((saved, closest.call_count), (0, 0))
+        # The day after has no video yet, so it is still filled.
+        with mock.patch.object(fetch_images, "hv_get_closest_image", return_value=(None, None)) as closest:
+            fetch_images.backfill_range("SDO_211", 18, datetime(2026, 11, 28, 23, 58, tzinfo=UTC),
+                                        datetime(2026, 11, 29, 0, 1, tzinfo=UTC), 1, tolerance_min=0)
+        self.assertEqual([c.args[1].minute for c in closest.call_args_list], [0, 1])
 
     def test_analysis_is_throttled_and_off_thread(self):
         submitted = []

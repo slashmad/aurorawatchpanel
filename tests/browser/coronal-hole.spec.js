@@ -87,12 +87,37 @@ test('coronal hole card shows the latest 211 analysis with SWPC number, polarity
   await expect(card.locator('.ch-region[data-track="11"] .ch-flag')).toHaveText('polar');
   await expect(card.locator('.ch-region').first().locator('.ch-item')).toHaveCount(3);
   await expect(card.locator('.ch-region').first()).toContainText('HSS');
-  await expect(card.locator('.ch-marker')).toHaveCount(3);
+  // Every detected part is marked on the image, so both parts of track 10 carry its name.
+  await expect(card.locator('.ch-marker')).toHaveCount(4);
   await expect(card.locator('.ch-meta')).toContainText('23 min old');
   await expect(card.locator('.ch-meta')).not.toHaveClass(/is-stale/);
   await expect(card.locator('.ch-foot a')).toHaveAttribute('href', '/data/images/Synoptic/test.jpg');
   await card.locator('#ch-prev').click();
   await expect.poll(() => requests.some(r => r.startsWith('/api/coronal_holes/latest?at='))).toBe(true);
+});
+
+test('a long coronal hole in several parts shows one entry with its passage span', async ({ page }) => {
+  // CH 15 on 5 Dec 2026: SWPC draws one hole; we detect three parts that cross the
+  // central meridian days apart. All carry the SWPC number after a filled map.
+  const data = latest();
+  const part = (label, trackId, lonDeg, cmDays, area) => ({
+    label, track_id: trackId, swpc_number: 15, swpc_source: 'auto', area_pct: area, area_1e9_km2: area * 30,
+    lat_deg: -20, lon_deg: lonDeg, x_norm: 0.5 + lonDeg / 200, y_norm: 0.6, polarity: '-', b_mean_g: -5,
+    cm_passage: iso(now + 0.3 * day), part_cm_passage: iso(now + cmDays * day),
+    hss_start: iso(now + 2.3 * day), hss_end: iso(now + 4.3 * day), geoeffective: true,
+  });
+  data.regions = [part(1, 33, -4, 0.3, 2.8), part(2, 33, 57, -4.3, 1.4), part(3, 33, 30, -2.2, 0.8)];
+  await openDashboard(page, { '/api/coronal_holes/latest': () => data });
+  const card = page.locator('#coronal-hole-card');
+  await expect(card.locator('.ch-region')).toHaveCount(1);
+  const row = card.locator('.ch-region');
+  await expect(row).toContainText('CH 15');
+  await expect(row).toContainText('(3 parts)');
+  await expect(row).toContainText('5.0 %');
+  const fmt = (ms) => new Date(ms).toLocaleDateString('en-GB', { day: 'numeric', month: 'short', timeZone: 'UTC' });
+  await expect(row.locator('.ch-item').nth(1)).toHaveText(`CM passage ${fmt(now - 4.3 * day)}–${fmt(now + 0.3 * day)} (now)`);
+  await expect(row.locator('.ch-item').nth(2)).toHaveText(`HSS ${fmt(now - 2.3 * day)}–${fmt(now + 4.3 * day)} (now)`);
+  await expect(card.locator('.ch-marker')).toHaveText(['CH 15', 'CH 15', 'CH 15']);
 });
 
 test('coronal hole card flags an analysis that stopped updating', async ({ page }) => {

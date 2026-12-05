@@ -7,8 +7,10 @@ from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
 
+import coronal_hole_footprint as fp
 from coronal_hole_detection import ALGORITHM_VERSION, Detection
-from coronal_hole_tracking import (ACTIVE_GAP, RegionObs, TrackState, assign_regions, match_swpc)
+from coronal_hole_tracking import (ACTIVE_GAP, RegionObs, TrackState, absorb, assign_regions, match_swpc,
+                                   set_position, swpc_footprint_matches)
 
 SCHEMA = (
     """
@@ -127,9 +129,18 @@ def aware(dt: datetime | None) -> datetime | None:
     return dt.replace(tzinfo=timezone.utc) if dt.tzinfo is None else dt.astimezone(timezone.utc)
 
 
+# Columns added after the first release (2026-12): Carrington footprints (coronal_hole_footprint).
+MIGRATIONS = (
+    "ALTER TABLE coronal_hole_regions ADD COLUMN IF NOT EXISTS footprint TEXT NULL",
+    "ALTER TABLE coronal_hole_tracks ADD COLUMN IF NOT EXISTS footprint TEXT NULL",
+    "ALTER TABLE coronal_hole_tracks ADD COLUMN IF NOT EXISTS footprint_prev TEXT NULL",
+    "ALTER TABLE swpc_synoptic_holes ADD COLUMN IF NOT EXISTS footprint TEXT NULL",
+)
+
+
 def ensure_schema(conn) -> None:
     with conn.cursor() as cur:
-        for stmt in SCHEMA:
+        for stmt in SCHEMA + MIGRATIONS:
             cur.execute(stmt)
 
 
@@ -171,12 +182,13 @@ def save_frame(conn, det: Detection, filename: str, overlay_rel: str | None,
                 """INSERT INTO coronal_hole_regions (frame_id, timestamp, label, area_frac, area_km2, disk_frac,
                    lat_deg, lon_deg, carrington_lon, min_lat, max_lat, min_lon, max_lon, x_norm, y_norm,
                    intensity_ratio, b_mean_g, b_abs_mean_g, flux_mx, flux_imbalance, polarity,
-                   cm_passage, hss_start, hss_end, geoeffective)
-                   VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)""",
+                   cm_passage, hss_start, hss_end, geoeffective, footprint)
+                   VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)""",
                 (frame_id, ts, r.label, r.area_frac, r.area_km2, r.disk_frac, r.lat_deg, r.lon_deg,
                  r.carrington_lon, r.min_lat, r.max_lat, r.min_lon, r.max_lon, r.x_norm, r.y_norm,
                  r.intensity_ratio, r.b_mean_g, r.b_abs_mean_g, r.flux_mx, r.flux_imbalance, r.polarity,
-                 naive_utc(r.cm_passage), naive_utc(r.hss_start), naive_utc(r.hss_end), int(r.geoeffective)))
+                 naive_utc(r.cm_passage), naive_utc(r.hss_start), naive_utc(r.hss_end), int(r.geoeffective),
+                 fp.encode(r.footprint)))
             ids.append(int(cur.lastrowid))
     return frame_id, ids
 
@@ -186,7 +198,7 @@ def save_frame(conn, det: Detection, filename: str, overlay_rel: str | None,
 # ---------------------------------------------------------------------------
 TRACK_COLUMNS = ("id, first_seen, last_seen, carrington_rotation, carrington_lon, lat_deg, area_frac, "
                  "max_area_frac, best_abs_lon, cm_passage, best_frame_id, polarity, b_mean_g, "
-                 "previous_track_id, swpc_number, swpc_source")
+                 "previous_track_id, swpc_number, swpc_source, footprint, footprint_prev")
 
 
 def _track_from_row(r) -> TrackState:
@@ -199,6 +211,7 @@ def _track_from_row(r) -> TrackState:
         b_mean_g=float(r["b_mean_g"]) if r["b_mean_g"] is not None else None,
         previous_track_id=r["previous_track_id"], best_frame_id=r["best_frame_id"],
         carrington_rotation=r["carrington_rotation"], swpc_number=r["swpc_number"], swpc_source=r["swpc_source"],
+        footprint=fp.decode(r.get("footprint")), footprint_prev=fp.decode(r.get("footprint_prev")),
     )
 
 
@@ -216,21 +229,59 @@ def load_tracks(conn, since: datetime, until: datetime | None = None) -> list[Tr
 def save_track(conn, t: TrackState) -> int:
     values = (naive_utc(t.first_seen), naive_utc(t.last_seen), t.carrington_rotation, t.carrington_lon,
               t.lat_deg, t.area_frac, t.max_area_frac, t.best_abs_lon if t.best_abs_lon < 900 else None,
-              naive_utc(t.cm_passage), t.best_frame_id, t.polarity, t.b_mean_g, t.previous_track_id)
+              naive_utc(t.cm_passage), t.best_frame_id, t.polarity, t.b_mean_g, t.previous_track_id,
+              fp.encode(t.footprint), fp.encode(t.footprint_prev))
     with conn.cursor() as cur:
         if t.id is None:
             cur.execute(
                 """INSERT INTO coronal_hole_tracks (first_seen, last_seen, carrington_rotation, carrington_lon,
                    lat_deg, area_frac, max_area_frac, best_abs_lon, cm_passage, best_frame_id, polarity,
-                   b_mean_g, previous_track_id) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)""", values)
+                   b_mean_g, previous_track_id, footprint, footprint_prev)
+                   VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)""", values)
             t.id = int(cur.lastrowid)
         else:
             cur.execute(
                 """UPDATE coronal_hole_tracks SET first_seen=%s, last_seen=%s, carrington_rotation=%s,
                    carrington_lon=%s, lat_deg=%s, area_frac=%s, max_area_frac=%s, best_abs_lon=%s,
-                   cm_passage=%s, best_frame_id=%s, polarity=%s, b_mean_g=%s, previous_track_id=%s
-                   WHERE id=%s""", values + (t.id,))
+                   cm_passage=%s, best_frame_id=%s, polarity=%s, b_mean_g=%s, previous_track_id=%s,
+                   footprint=%s, footprint_prev=%s WHERE id=%s""", values + (t.id,))
     return t.id
+
+
+def merge_tracks(conn, winner: TrackState, losers: list[TrackState]) -> None:
+    """Fold stored tracks into `winner`: they were one hole. Regions and SWPC links move over."""
+    ids = [t.id for t in losers if t.id is not None and t.id != winner.id]
+    for t in losers:
+        absorb(winner, t)
+    if winner.id is None or not ids:
+        save_track(conn, winner)
+    if not ids:
+        return
+    marks = ",".join(["%s"] * len(ids))
+    with conn.cursor() as cur:
+        cur.execute(f"UPDATE coronal_hole_regions SET track_id=%s WHERE track_id IN ({marks})", (winner.id, *ids))
+        cur.execute(f"UPDATE swpc_synoptic_holes SET track_id=%s WHERE track_id IN ({marks})", (winner.id, *ids))
+        cur.execute(f"UPDATE coronal_hole_tracks SET previous_track_id=%s WHERE previous_track_id IN ({marks})",
+                    (winner.id, *ids))
+        cur.execute("SELECT swpc_number FROM coronal_hole_tracks WHERE id=%s", (winner.id,))
+        row = cur.fetchone()
+        if row and row["swpc_number"] is None:
+            # Keep the most recent SWPC number among the absorbed tracks.
+            cur.execute(f"""UPDATE coronal_hole_tracks w JOIN (
+                               SELECT swpc_number, swpc_source, swpc_polarity, swpc_confidence, swpc_map_time
+                               FROM coronal_hole_tracks WHERE id IN ({marks}) AND swpc_number IS NOT NULL
+                               ORDER BY swpc_map_time DESC LIMIT 1) l
+                           SET w.swpc_number=l.swpc_number, w.swpc_source=l.swpc_source,
+                               w.swpc_polarity=l.swpc_polarity, w.swpc_confidence=l.swpc_confidence,
+                               w.swpc_map_time=l.swpc_map_time
+                           WHERE w.id=%s""", (*ids, winner.id))
+        cur.execute(f"DELETE FROM coronal_hole_tracks WHERE id IN ({marks})", tuple(ids))
+        # Position, area and footprint now cover every part in the latest frame.
+        cur.execute("""SELECT id, carrington_lon, lat_deg, lon_deg, area_frac, cm_passage, polarity, b_mean_g,
+                       footprint FROM coronal_hole_regions WHERE track_id=%s AND timestamp=%s""",
+                    (winner.id, naive_utc(winner.last_seen)))
+        set_position(winner, _region_obs(cur.fetchall()))
+    save_track(conn, winner)
 
 
 def track_frame(conn, frame_id: int, when: datetime, carrington_rotation: int | None,
@@ -242,6 +293,13 @@ def track_frame(conn, frame_id: int, when: datetime, carrington_rotation: int | 
                if t.last_seen < when - ACTIVE_GAP]
     upd = assign_regions(regions, active, when, history, frame_id=frame_id,
                          carrington_rotation=carrington_rotation)
+    absorbed = {loser for loser, _ in upd.merges}
+    for loser, winner in upd.merges:
+        survivor = winner
+        while survivor in absorbed:   # chained merges within one frame
+            survivor = next(w for lo, w in upd.merges if lo == survivor)
+        if upd.tracks[loser].id is not None:
+            merge_tracks(conn, upd.tracks[survivor], [upd.tracks[loser]])
     touched = {a.track_index for a in upd.assignments}
     for i in touched:
         save_track(conn, upd.tracks[i])
@@ -254,7 +312,8 @@ def track_frame(conn, frame_id: int, when: datetime, carrington_rotation: int | 
 def _region_obs(rows) -> list[RegionObs]:
     return [RegionObs(key=int(r["id"]), carrington_lon=float(r["carrington_lon"]), lat_deg=float(r["lat_deg"]),
                       lon_deg=float(r["lon_deg"]), area_frac=float(r["area_frac"]), cm_passage=aware(r["cm_passage"]),
-                      polarity=r["polarity"], b_mean_g=float(r["b_mean_g"]) if r["b_mean_g"] is not None else None)
+                      polarity=r["polarity"], b_mean_g=float(r["b_mean_g"]) if r["b_mean_g"] is not None else None,
+                      footprint=fp.decode(r.get("footprint")))
             for r in rows]
 
 
@@ -283,8 +342,8 @@ def rebuild_tracks(conn, since: datetime, log=print) -> int:
         frames = cur.fetchall()
     for f in frames:
         with conn.cursor() as cur:
-            cur.execute("""SELECT id, carrington_lon, lat_deg, lon_deg, area_frac, cm_passage, polarity, b_mean_g
-                           FROM coronal_hole_regions WHERE frame_id=%s""", (f["id"],))
+            cur.execute("""SELECT id, carrington_lon, lat_deg, lon_deg, area_frac, cm_passage, polarity, b_mean_g,
+                           footprint FROM coronal_hole_regions WHERE frame_id=%s""", (f["id"],))
             regs = _region_obs(cur.fetchall())
         if regs:
             track_frame(conn, int(f["id"]), aware(f["timestamp"]), f["carrington_rotation"], regs)
@@ -297,11 +356,16 @@ def rebuild_tracks(conn, since: datetime, log=print) -> int:
 # SWPC references
 # ---------------------------------------------------------------------------
 def link_swpc(conn, since: datetime) -> int:
-    """Attach SWPC numbers to tracks by position. Manual entries win over automatic ones."""
+    """Attach SWPC numbers to tracks. Manual entries win over automatic ones.
+
+    A machine-filled map area (with a footprint) names every track inside it,
+    and those tracks merge into one: SWPC draws them as one hole. Entries
+    without a footprint (manual links) match the nearest track by position.
+    """
     since = aware(since)
     with conn.cursor() as cur:
-        cur.execute("""SELECT id, timestamp, source, number, polarity, confidence, lat_deg, carrington_lon, area_frac
-                       FROM swpc_synoptic_holes WHERE timestamp >= %s AND number IS NOT NULL
+        cur.execute("""SELECT id, timestamp, source, number, polarity, confidence, lat_deg, carrington_lon, area_frac,
+                       footprint FROM swpc_synoptic_holes WHERE timestamp >= %s AND number IS NOT NULL
                        ORDER BY (source='manual'), timestamp""", (naive_utc(since),))
         refs = cur.fetchall()
     if not refs:
@@ -309,12 +373,24 @@ def link_swpc(conn, since: datetime) -> int:
     tracks = load_tracks(conn, since - timedelta(days=2))
     linked = 0
     for ref in refs:
-        t = match_swpc(float(ref["lat_deg"]), float(ref["carrington_lon"]), float(ref["area_frac"] or 0.0),
-                       aware(ref["timestamp"]), tracks)
-        if t is None:
+        when = aware(ref["timestamp"])
+        grid = fp.decode(ref.get("footprint"))
+        if grid is not None:
+            matches = [t for t in swpc_footprint_matches(grid, when, tracks)
+                       if t.swpc_source != "manual" or ref["source"] == "manual"]
+        else:
+            t = match_swpc(float(ref["lat_deg"]), float(ref["carrington_lon"]), float(ref["area_frac"] or 0.0),
+                           when, tracks)
+            matches = [t] if t is not None and (t.swpc_source != "manual" or ref["source"] == "manual") else []
+        if not matches:
             continue
-        if t.swpc_source == "manual" and ref["source"] != "manual":
-            continue
+        if len(matches) > 1:
+            winner = min(matches, key=lambda t: (t.swpc_number != ref["number"], t.first_seen, t.id))
+            losers = [t for t in matches if t is not winner]
+            merge_tracks(conn, winner, losers)
+            tracks = [t for t in tracks if all(t is not lo for lo in losers)]
+            matches = [winner]
+        t = matches[0]
         with conn.cursor() as cur:
             cur.execute("UPDATE swpc_synoptic_holes SET track_id=%s WHERE id=%s", (t.id, ref["id"]))
             cur.execute("""UPDATE coronal_hole_tracks SET swpc_number=%s, swpc_source=%s, swpc_polarity=%s,

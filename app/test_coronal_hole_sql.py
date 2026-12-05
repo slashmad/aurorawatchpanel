@@ -60,7 +60,8 @@ class CoronalHoleSqlTest(unittest.TestCase):
         fid, ids = self.store.save_frame(self.conn, det, f"SDO_211_{when:%Y%m%dT%H%M%S}Z.jpg",
                                          f"211/{when:%Y/%m/%d}/SDO_211_{when:%Y%m%dT%H%M%S}Z_ch.jpg", when)
         obs = [RegionObs(key=i, carrington_lon=r.carrington_lon, lat_deg=r.lat_deg, lon_deg=r.lon_deg,
-                         area_frac=r.area_frac, cm_passage=r.cm_passage, polarity=r.polarity, b_mean_g=r.b_mean_g)
+                         area_frac=r.area_frac, cm_passage=r.cm_passage, polarity=r.polarity, b_mean_g=r.b_mean_g,
+                         footprint=r.footprint)
                for i, r in zip(ids, det.regions)]
         self.store.track_frame(self.conn, fid, when, det.carrington_rotation, obs)
         return det
@@ -122,6 +123,47 @@ class CoronalHoleSqlTest(unittest.TestCase):
             pred = client.get("/api/coronal_holes/grouped", params={"month": nxt}).json()["predictions"]
             self.assertTrue(any(p["rotation_offset"] == 1 and p["swpc_number"] == 14 for p in pred))
             self.assertTrue(client.get("/api/coronal_hole_rotations").json()["rotations"])
+
+
+    def test_one_swpc_area_merges_our_parts_into_one_numbered_track(self):
+        import coronal_hole_footprint as fp
+        from coronal_hole_tracking import TrackState
+
+        t0 = datetime.now(UTC).replace(microsecond=0) - timedelta(hours=6)
+
+        def box(lat0, lat1, lon0, lon1):
+            lat, lon = np.meshgrid(np.arange(lat0, lat1, 0.5), np.arange(lon0, lon1, 0.5))
+            return fp.grid_from_latlon(lat, lon)
+
+        parts = [box(-35, -25, 130, 180), box(-20, -10, 185, 215), box(4, 12, 170, 182)]
+        ids = []
+        for i, g in enumerate(parts):
+            t = TrackState(id=None, first_seen=t0 - timedelta(days=i), last_seen=t0, carrington_lon=150.0 + 20 * i,
+                           lat_deg=-20.0, area_frac=0.01, max_area_frac=0.01, footprint=g)
+            ids.append(self.store.save_track(self.conn, t))
+        with self.conn.cursor() as cur:
+            for tid, g in zip(ids, parts):   # each track's part in the latest frame
+                cur.execute("""INSERT INTO coronal_hole_regions (frame_id, timestamp, label, track_id, area_frac,
+                               lat_deg, lon_deg, carrington_lon, footprint) VALUES (1,%s,1,%s,0.01,-20,0,150,%s)""",
+                            (t0.replace(tzinfo=None), tid, fp.encode(g)))
+            cur.execute("""INSERT INTO swpc_synoptic_holes (map_id, timestamp, source, number, polarity, confidence,
+                           lat_deg, carrington_lon, area_frac, footprint) VALUES (1,%s,'auto',15,NULL,4,-18,164,0.04,%s)""",
+                        (t0.replace(tzinfo=None), fp.encode(box(-35, -8, 128, 216) | box(-10, 12, 168, 184))))
+        self.assertEqual(self.store.link_swpc(self.conn, t0 - timedelta(days=1)), 1)
+        with self.conn.cursor() as cur:
+            cur.execute("SELECT id, swpc_number FROM coronal_hole_tracks")
+            tracks = cur.fetchall()
+            cur.execute("SELECT DISTINCT track_id FROM coronal_hole_regions")
+            region_tracks = [r["track_id"] for r in cur.fetchall()]
+            cur.execute("SELECT track_id FROM swpc_synoptic_holes")
+            ref_track = cur.fetchone()["track_id"]
+        oldest = ids[2]   # first seen two days earlier: it keeps its identity
+        self.assertEqual(tracks, [{"id": oldest, "swpc_number": 15}])
+        self.assertEqual((region_tracks, ref_track), ([oldest], oldest))
+        # The surviving track now describes all parts: summed area, one footprint.
+        merged = self.store.load_tracks(self.conn, t0 - timedelta(days=3))[0]
+        self.assertEqual(fp.cells(merged.footprint), sum(fp.cells(g) for g in parts))
+        self.assertAlmostEqual(merged.area_frac, 0.03)
 
 
 def math_sin(deg):

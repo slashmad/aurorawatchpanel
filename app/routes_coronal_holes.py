@@ -140,6 +140,8 @@ def _region_out(r: dict) -> dict:
         "cm_passage": _iso(r.get("track_cm_passage") or r.get("cm_passage")),
         "hss_start": _hss(r.get("track_cm_passage"))[0] if r.get("track_cm_passage") else _iso(r.get("hss_start")),
         "hss_end": _hss(r.get("track_cm_passage"))[1] if r.get("track_cm_passage") else _iso(r.get("hss_end")),
+        # This part's own estimate: a hole in several parts spans a range of passages.
+        "part_cm_passage": _iso(r.get("cm_passage")),
         "track_polarity": r.get("track_polarity"),
         "track_b_mean_g": _num(r.get("track_b_mean_g"), 2),
         "geoeffective": bool(r.get("geoeffective")),

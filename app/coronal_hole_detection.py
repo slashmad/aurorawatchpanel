@@ -27,7 +27,9 @@ from datetime import datetime, timedelta, timezone
 import cv2
 import numpy as np
 
-ALGORITHM_VERSION = "211-v1"
+import coronal_hole_footprint as fp
+
+ALGORITHM_VERSION = "211-v2"   # v2: Carrington footprints per region
 SOLAR_RADIUS_KM = 695_700.0
 HEMISPHERE_KM2 = 2.0 * math.pi * SOLAR_RADIUS_KM ** 2
 # Coronal holes rotate close to the Carrington rate as seen from Earth.
@@ -225,9 +227,11 @@ class Region:
     flux_mx: float | None = None
     flux_imbalance: float | None = None
     polarity: str | None = None
+    footprint: np.ndarray | None = field(default=None, repr=False)  # Carrington grid (coronal_hole_footprint)
 
     def as_dict(self) -> dict:
         d = asdict(self)
+        d.pop("footprint", None)
         for k in ("cm_passage", "hss_start", "hss_end"):
             d[k] = d[k].isoformat()
         return d
@@ -392,6 +396,7 @@ def detect(image: np.ndarray, timestamp: datetime, *, seed_ratio: float = SEED_R
             hss_start=cm_passage + timedelta(days=HSS_DELAY_DAYS[0]),
             hss_end=cm_passage + timedelta(days=HSS_DELAY_DAYS[1]),
             geoeffective=abs(lat_c) <= GEOEFFECTIVE_LAT_DEG,
+            footprint=fp.close(fp.grid_from_latlon(lat, (eph["l0"] + lon) % 360.0)),
         ))
 
     regions.sort(key=lambda r: r.area_frac, reverse=True)

@@ -160,7 +160,9 @@ docker compose exec fetch_images python coronal_hole_swpc.py tracks --days 5
 docker compose exec fetch_images python coronal_hole_swpc.py link --track 123 --number 14 --polarity +
 ```
 
-SWPC publishes its synoptic map only as a drawing. Machine-filled maps are read with tesseract; hand-drawn maps cannot be read reliably, so their numbers are entered with `link`. Each number records whether it came from the map or by hand. Polarity and field values always come from SDO/HMI. Detection thresholds and the 2–4 day delay of the high-speed stream are heuristics.
+SWPC publishes its synoptic map only as a drawing. Machine-filled maps are read with tesseract; hand-drawn maps cannot be read reliably, so their numbers are entered with `link`. Each number records whether it came from the map or by hand. Polarity and field values always come from SDO/HMI.
+
+Each detected area and each filled SWPC area is stored as a footprint on a 2° Carrington grid. A hole keeps its track while its footprint overlaps the previous one, so it stays one hole when it grows, shrinks or splits. Every track inside one filled SWPC area gets that number and is merged into one track, because SWPC draws them as one hole. Frames analysed before footprints existed use a disc of the same area. After an upgrade, rerun `ingest-dir` and a `--backfill --force` over the affected days to store footprints. Detection thresholds and the 2–4 day delay of the high-speed stream are heuristics.
 
 ## Repository data policy
 
