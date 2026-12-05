@@ -1,6 +1,6 @@
 # /app/fetch_magnetometer_fmi.py
 
-from utils import nowstr, log, DB, get_db, wait_for_db, ensure_table, fetch_text
+from utils import nowstr, log, DB, get_db, wait_for_db, ensure_table, fetch_text, is_fill_row
 
 STATIONS = {
     "KEV": "https://space.fmi.fi/image/realtime/UT/KEV/KEVdata_01.txt",
@@ -59,14 +59,11 @@ def fetch_and_store():
             parts = line.split()
             if len(parts) < 9:
                 continue
-            # Skip placeholder/invalid values (as in global/other fetchers)
-            if any(p in ("99999.00", "-99999.00", "999999", "-999999") for p in parts[6:9]):
+            # Skip fill values in any spelling (99999.00, 99999.9, 999999, ...).
+            if is_fill_row(parts[6:9]):
                 continue
             # Skip "bad constant" values for this station (e.g. SOD x >= 86994.54)
-            try:
-                x_val = float(parts[6])
-            except Exception:
-                continue
+            x_val = float(parts[6])
             if station in BAD_CONSTANTS_MIN and x_val >= BAD_CONSTANTS_MIN[station]:
                 continue
             try:

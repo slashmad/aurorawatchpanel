@@ -384,6 +384,35 @@ class AllskyLatestEndpointTests(unittest.TestCase):
             self.assertEqual(thumbnails["date"], today)
             self.assertEqual(thumbnails["items"][0]["captured"], "00:04:03")
 
+    def test_tavelsjo_thumbnails_keep_the_whole_night_after_midnight(self):
+        previous, today = "20261204", "20261205"
+        camera = {**main.ALLSKY_CAMERAS["tavelsjo"], "root": str(self.local_root)}
+        for day, times in ((previous, ("115959", "150000", "234904")), (today, ("000115", "123000"))):
+            folder = main._allsky_local_day_dir(self.local_root, day)
+            folder.mkdir(parents=True)
+            for hms in times:
+                (folder / f"Lyckebo_{day}T{hms}Z.jpg").touch()
+
+        def strip(date):
+            with (
+                patch.dict(main.ALLSKY_CAMERAS, {"tavelsjo": camera}),
+                patch.dict(main._ALLSKY_CACHE_BY_CAM, {}, clear=True),
+                patch.dict(main._ALLSKY_THUMBS_CACHE_BY_CAM, {}, clear=True),
+            ):
+                return main.allsky_thumbnails(cam="tavelsjo", date=date)["items"]
+
+        noon_frame = main._allsky_local_day_dir(self.local_root, today) / f"Lyckebo_{today}T123000Z.jpg"
+        # Afternoon: the new night has not started, so only today's frames.
+        self.assertEqual([it["captured"] for it in strip(today)], ["12:30:00", "00:01:15"])
+
+        noon_frame.unlink()
+        night = strip(today)
+        self.assertEqual([it["captured"] for it in night], ["00:01:15", "23:49:04", "15:00:00"])
+        self.assertEqual(night[1]["full_url"],
+                         f"/data/images/lyckebocam/2026/12/04/Lyckebo_{previous}T234904Z.jpg")
+        # A past day ends late in the evening and stays a single calendar day.
+        self.assertEqual([it["captured"] for it in strip(previous)], ["23:49:04", "15:00:00", "11:59:59"])
+
     def test_tavelsjo_missing_folder_and_empty_folder_errors_are_not_cached(self):
         camera = {
             "type": "local",

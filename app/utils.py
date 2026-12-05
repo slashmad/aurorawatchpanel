@@ -96,3 +96,14 @@ def parse_datetime(s, fmt1, fmt2=None):
             except Exception:
                 return None
         return None
+
+# IAGA-2002 fill values are 88888 (not observed) and 99999 (missing); feeds also
+# write 99999.9 or 999999. No real geomagnetic field component comes near these.
+MAGNETOMETER_FILL_MIN = 88888.0
+
+def is_fill_row(fields):
+    """True when a magnetometer field is unparsable or a fill value."""
+    try:
+        return any(abs(float(f)) >= MAGNETOMETER_FILL_MIN for f in fields)
+    except ValueError:
+        return True

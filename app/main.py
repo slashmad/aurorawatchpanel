@@ -17,7 +17,7 @@ from fastapi.templating import Jinja2Templates
 from fastapi.middleware.cors import CORSMiddleware
 from html import escape
 from typing import Annotated
-from utils import DB, fetch_text, get_db
+from utils import DB, MAGNETOMETER_FILL_MIN, fetch_text, get_db
 from pathlib import Path
 from datetime import date, datetime, timedelta, timezone
 from timezonefinder import TimezoneFinder
@@ -165,6 +165,10 @@ ALLSKY_CAMERAS = {
     "base": "https://www.irf.se/alis/allsky/krn/",
   },
 }
+
+# Local cameras record night sessions across midnight (Tavelsjö: 15:00–07:00).
+# Before this local time, the strip also shows the previous evening.
+ALLSKY_NIGHT_SPLIT_HMS = "120000"
 
 def _allsky_validate_cam(cam: str) -> str:
     cam = (cam or "").strip().lower()
@@ -452,27 +456,27 @@ def allsky_thumbnails(cam: str = "ytterboda", date: str | None = None):
     elif cfg["type"] == "local":
         root = Path(cfg["root"])
         thumb_dir = cfg.get("thumb_dir", "thumbnails")
-        files = _allsky_local_files(root, pick_date)
-        if files is None:
-            data = {"date": pick_date, "items": []}
-        else:
-            files.sort(reverse=True)
+        days = [(pick_date, _allsky_local_files(root, pick_date))]
+        latest_hms = (_allsky_parse_local_filename(latest.get("filename") or "") or ("", ""))[1]
+        if latest_hms and latest_hms < ALLSKY_NIGHT_SPLIT_HMS:
+            # The night started yesterday evening: keep it in the strip after midnight.
+            previous = (datetime.strptime(pick_date, "%Y%m%d") - timedelta(days=1)).strftime("%Y%m%d")
+            evening = [fn for fn in (_allsky_local_files(root, previous) or [])
+                       if _allsky_parse_local_filename(fn)[1] >= ALLSKY_NIGHT_SPLIT_HMS]
+            days.append((previous, evening))
 
-            items = []
-            for fn in files:
-                parsed = _allsky_parse_local_filename(fn)
-                captured = ""
-                if parsed:
-                    _, hms = parsed
-                    captured = f"{hms[0:2]}:{hms[2:4]}:{hms[4:6]}"
-                full_url, thumb_url = _allsky_local_urls(root, thumb_dir, pick_date, fn)
+        items = []
+        for ymd, files in days:
+            for fn in sorted(files or [], reverse=True):
+                _, hms = _allsky_parse_local_filename(fn)
+                full_url, thumb_url = _allsky_local_urls(root, thumb_dir, ymd, fn)
                 items.append({
                     "filename": fn,
-                    "captured": captured,
+                    "captured": f"{hms[0:2]}:{hms[2:4]}:{hms[4:6]}",
                     "thumb_url": thumb_url,
                     "full_url": full_url,
                 })
-            data = {"date": pick_date, "items": items}
+        data = {"date": pick_date, "items": items}
 
     elif cfg["type"] == "irf_alis_krn":
         data = _allsky_kiruna_thumbs(cfg["base"], pick_date)
@@ -747,14 +751,15 @@ def _load_replay_database(start_utc, end_utc, station_list, component):
                     """,
                     (station, start_naive, end_naive),
                 )
-                rows = cur.fetchall()
-                vals = [rr["v"] for rr in rows if rr.get("v") is not None]
+                rows = [rr for rr in cur.fetchall()
+                        if rr.get("v") is not None and abs(rr["v"]) < MAGNETOMETER_FILL_MIN]
+                vals = [rr["v"] for rr in rows]
                 if not vals:
                     continue
                 base = sum(vals) / len(vals)
                 out = []
                 for rr in rows:
-                    if rr.get("v") is None or rr.get("timestamp") is None:
+                    if rr.get("timestamp") is None:
                         continue
                     ts = rr["timestamp"].replace(tzinfo=timezone.utc)
                     out.append({
@@ -1071,11 +1076,10 @@ def query_relative_series(cur, table, column, station, cutoff, max_points=MAGNET
     `table` and `column` must come from the endpoints' fixed allowlists.
     Returns [] when the station has no valid values in the window.
     """
-    valid_sample = f"{column} IS NOT NULL"
-    if table == "magnetometer" and station == "TOP":
-        # Older TOP minute rows can contain IAGA fill values such as 99999.
-        # Exclude them before calculating the mean or selecting the latest row.
-        valid_sample = f"ABS({column}) < 88888"
+    # Stored rows can hold fill values such as 99999 or 99999.9 (older TOP rows,
+    # FMI MAS in Nov–Dec 2026). Exclude them before calculating the mean or
+    # selecting the latest row; a real field component never comes near 88888 nT.
+    valid_sample = f"ABS({column}) < {MAGNETOMETER_FILL_MIN:g}"
 
     if latest_only:
         # Same baseline and final non-null sample as the chart, without sorting
@@ -1411,7 +1415,7 @@ def by_aurora_score_series_synced(
                     (station, cutoff)
                 )
                 for row in cur.fetchall():
-                    if row[col_x] is not None:
+                    if row[col_x] is not None and abs(row[col_x]) < MAGNETOMETER_FILL_MIN:
                         station_data[station].append((row["timestamp"], row[col_x]))
 
         # Detrend

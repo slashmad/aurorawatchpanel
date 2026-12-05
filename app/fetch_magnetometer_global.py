@@ -1,6 +1,6 @@
 # ---- app/fetch_magnetometer_global.py ----
 
-from utils import nowstr, log, DB, get_db, wait_for_db, ensure_table, fetch_text, parse_datetime
+from utils import nowstr, log, DB, get_db, wait_for_db, ensure_table, fetch_text, parse_datetime, is_fill_row
 from datetime import datetime, timedelta
 import requests
 
@@ -46,8 +46,8 @@ def fetch_and_store_usgs_station(station_id):
     count = 0
     for line in data_lines:
         parts = line.split()
-        # SKIPPA OGILTIGA (framtida) VÄRDEN!
-        if any(p in ("99999.00", "-99999.00") for p in parts[3:7]):
+        # Skip fill values; USGS writes 99999.00 for future minutes.
+        if is_fill_row(parts[3:7]):
             continue
         try:
             dt = parse_datetime(

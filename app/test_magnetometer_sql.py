@@ -162,6 +162,25 @@ class RelativeSeriesSqlTests(unittest.TestCase):
         ])
         self.assertEqual(latest, series[-1:])
 
+    def test_fmi_fill_values_do_not_shift_the_baseline(self):
+        # FMI MAS stored 99999.9 rows for days; the forecast showed ΔX ≈ −8200 nT.
+        now = datetime(2026, 12, 2, 20, 30)
+        with self.db.cursor() as cur:
+            cur.execute(
+                "CREATE TEMPORARY TABLE magnetometer_fmi (station VARCHAR(10), timestamp DATETIME, "
+                "x FLOAT, y FLOAT, z FLOAT, PRIMARY KEY (station, timestamp))"
+            )
+            cur.executemany("INSERT INTO magnetometer_fmi VALUES (%s, %s, %s, %s, %s)", [
+                ("MAS", now - timedelta(hours=6), 99999.9, 99999.9, 99999.9),
+                ("MAS", now - timedelta(hours=5), 99999.9, 99999.9, 99999.9),
+                ("MAS", now - timedelta(minutes=2), 10640.0, 1.0, 1.0),
+                ("MAS", now, 10650.0, 1.0, 1.0),
+            ])
+            latest = main.query_relative_series(
+                cur, "magnetometer_fmi", "x", "MAS", now - timedelta(hours=12), latest_only=True
+            )
+        self.assertEqual(latest, [{"time": now, "value": 5.0}])
+
     def test_fmi_endpoint_end_to_end(self):
         with self.db.cursor() as cur:
             cur.execute(

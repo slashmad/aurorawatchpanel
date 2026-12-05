@@ -3,6 +3,7 @@ from datetime import datetime
 from unittest import mock
 
 import fetch_magnetometer as fm
+from utils import is_fill_row
 
 SAMPLE = """\
  Format                 IAGA-2002                                    |
@@ -15,6 +16,15 @@ DATE       TIME         DOY     KIRX        KIRY    KIRZ      KIRF   |
 garbage line
 2026-11-21 10:01:00.000 325     not-a-number 1 2 3
 """
+
+
+class FillValueTests(unittest.TestCase):
+    def test_every_fill_spelling_is_rejected(self):
+        for fields in (["99999.9", "1", "2"], ["99999.00", "1", "2"], ["1", "-999999", "2"],
+                       ["88888.00", "1", "2"], ["1", "n/a", "2"]):
+            with self.subTest(fields=fields):
+                self.assertTrue(is_fill_row(fields))
+        self.assertFalse(is_fill_row(["10653.3", "-1520.4", "52100.1"]))
 
 
 class ParseKirIagaTests(unittest.TestCase):
