@@ -24,8 +24,9 @@ from image_labels import draw_label, label_text
 IMAGE_ROOT = Path(os.getenv("AURORA_IMAGE_ROOT", "/app/data/images"))
 
 STATE_PATH = IMAGE_ROOT / ".sdo_hv_state.json"
-# fetch_timelapse.py turns each finished day into <root>/<key>/YYYY/MM/<key>_YYYYMMDD.mp4 and
-# deletes that day's frames. Backfills never download an archived day again.
+# sdo_timelapse.py turns each day the daily backfill has finished into
+# <root>/<key>/YYYY/MM/<key>_YYYYMMDD.mp4 and deletes its frames. Backfills never download an
+# archived day again.
 TIMELAPSE_ROOT = Path(os.getenv("AURORA_TIMELAPSE_ROOT", "/app/data/suvi-timelapse"))
 
 # Parallellism

@@ -142,6 +142,12 @@ Important values include:
 
 Use `docker-compose.override.yml` for machine-specific mounts or service overrides. It is ignored by Git.
 
+### SDO timelapse archive
+
+`fetch_images` keeps each SDO/AIA channel as single frames in `app/data/images/SDO_<channel>`. Its daily backfill (from `SDO_DAILY_BACKFILL_HHMM`, default 02:00 UTC) fills the previous day and then records that it ran. From then on the day is complete, and the `sdo_timelapse` service turns it into one video per channel at `app/data/suvi-timelapse/SDO_<channel>/YYYY/MM/SDO_<channel>_YYYYMMDD.mp4`. Days older than `SDO_TIMELAPSE_FALLBACK_DAYS` (default 3) are archived even without that record. Each new video is counted with ffprobe and must hold every frame before the frames are deleted. A failed day keeps its frames and is retried after `SDO_TIMELAPSE_RETRY_HOURS` (default 24). Backfills never download an archived day again.
+
+The Lyckebo webcam frames carry a burned-in date and time in Swedish time, taken from the web server's upload time (`Last-Modified`). The file names keep the camera's own clock.
+
 ### Coronal hole analysis
 
 `fetch_images` analyses a new SDO/AIA 211 frame every `CH_INTERVAL_MINUTES` (default 10; `CH_ENABLE=0` turns it off) and reads coronal hole numbers from each new SWPC synoptic map. The tables are created automatically. SDO/HMI magnetograms are cached in `app/data/hmi` (about 1 MB per analysed hour) and are not deleted automatically. SDO backfills run in a background thread and never pause the realtime fetch.

@@ -188,6 +188,21 @@ services:
       - mariadb
     restart: unless-stopped
 
+  sdo_timelapse:
+    # Turns each complete SDO day into one video per channel, then deletes its frames.
+    container_name: aurora-watch-sdo-timelapse
+    image: aurora-watch-nextgen:latest
+    env_file: *env-file
+    working_dir: /app
+    command: python sdo_timelapse.py
+    environment:
+      - PYTHONUNBUFFERED=1
+    volumes:
+      - ./app:/app
+      - ./app/data/images:/app/data/images
+      - ./app/data/suvi-timelapse:/app/data/suvi-timelapse
+    restart: unless-stopped
+
   fetch_images_lyckebo:
     container_name: aurora-watch-fetch-lyckebo
     image: aurora-watch-nextgen:latest

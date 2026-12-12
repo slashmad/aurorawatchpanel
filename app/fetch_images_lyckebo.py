@@ -4,12 +4,16 @@ import re
 import json
 import time
 from pathlib import Path
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
+from email.utils import parsedate_to_datetime
 from urllib.parse import urljoin, urlparse
+from zoneinfo import ZoneInfo
 
 import requests
 from PIL import Image
 from io import BytesIO
+
+from image_labels import draw_label
 
 
 # =========================
@@ -38,6 +42,12 @@ UA = os.getenv("LYCKEBO_UA", "slashmad-aurora-panel/1.0 (lyckebo-dirlist)")
 THUMB_WIDTH = int(os.getenv("LYCKEBO_THUMB_WIDTH", "320"))
 THUMB_QUALITY = int(os.getenv("LYCKEBO_THUMB_QUALITY", "88"))
 
+# The camera names its files by its own local clock, which runs a few minutes fast. The web
+# server's Last-Modified (always GMT) is when the frame arrived, so the label uses that.
+LOCAL_TZ = ZoneInfo(os.getenv("LYCKEBO_TZ", "Europe/Stockholm"))
+LABEL = os.getenv("LYCKEBO_LABEL", "Lyckebo")
+MAX_CLOCK_SKEW = timedelta(minutes=30)   # further off: the server time is not the upload time
+
 BASE_DIR = IMAGE_ROOT / KEY
 STATE_PATH = BASE_DIR / ".state.json"
 
@@ -46,7 +56,7 @@ BASE_DIR.mkdir(parents=True, exist_ok=True)
 
 
 def log(msg: str) -> None:
-    print(f"{datetime.utcnow().isoformat()}Z {msg}", flush=True)
+    print(f"{datetime.now(timezone.utc).replace(tzinfo=None).isoformat()}Z {msg}", flush=True)
 
 
 def load_state() -> dict:
@@ -74,10 +84,30 @@ def parse_dt_from_filename(name: str) -> datetime | None:
     return datetime(2000 + yy, mo, d, hh, mi, ss, tzinfo=timezone.utc)
 
 
-def bytes_to_jpeg(raw: bytes, quality: int = 90) -> bytes:
+def capture_time(last_modified: str | None, name_dt: datetime) -> datetime:
+    """UTC time of a frame: the server's Last-Modified, else the file name read as local time."""
+    named = name_dt.replace(tzinfo=LOCAL_TZ).astimezone(timezone.utc)
+    if last_modified:
+        try:
+            served = parsedate_to_datetime(last_modified)
+        except (TypeError, ValueError):
+            served = None
+        if served is not None and served.tzinfo is not None and abs(served - named) <= MAX_CLOCK_SKEW:
+            return served.astimezone(timezone.utc)
+    return named
+
+
+def label_for(when: datetime) -> str:
+    local = when.astimezone(LOCAL_TZ)
+    return f"{LABEL}  {local:%Y-%m-%d %H:%M} {local:%Z}"
+
+
+def bytes_to_jpeg(raw: bytes, quality: int = 90, label: str | None = None) -> bytes:
     im = Image.open(BytesIO(raw))
     if im.mode != "RGB":
         im = im.convert("RGB")
+    if label:
+        draw_label(im, label, backdrop=True)
     bio = BytesIO()
     im.save(bio, format="JPEG", quality=quality, optimize=True, progressive=True)
     return bio.getvalue()
@@ -181,7 +211,8 @@ def ensure_one(session: requests.Session, state: dict, dt: datetime, url: str, r
     if not r.content:
         return False
 
-    jpeg = bytes_to_jpeg(r.content, quality=90)
+    taken = capture_time(r.headers.get("Last-Modified"), dt)
+    jpeg = bytes_to_jpeg(r.content, quality=90, label=label_for(taken))
     p.write_bytes(jpeg)
 
     # Thumb (best effort, men vi loggar)

@@ -12,6 +12,7 @@ RUN apt-get update && \
         git \
         curl \
         fonts-dejavu \
+        ffmpeg \
         mariadb-client \
         tesseract-ocr \
         tesseract-ocr-swe \
