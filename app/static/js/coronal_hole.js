@@ -147,10 +147,13 @@ function regionRow(r, now) {
     const rel = r.cm_from ? relSpan(r.hss_start, r.hss_end, now) : relDays(r.hss_start, now);
     items.push(`HSS ${esc(fmtDay(r.hss_start))}–${esc(fmtDay(r.hss_end))} <span class="ch-rel">(${esc(rel)})</span>`);
   }
+  const held = r.held
+    ? ` <span class="ch-flag ch-held" title="Below the detection threshold in the latest images; kept from its last detection while it is on the visible disk">last seen ${esc(fmtUtc(r.last_seen))}</span>`
+    : '';
   return `
-    <li class="ch-region" data-track="${esc(r.track_id ?? '')}">
+    <li class="ch-region${r.held ? ' is-held' : ''}" data-track="${esc(r.track_id ?? '')}">
       <div class="ch-region-head">
-        <b>${esc(holeName(r))}</b>${parts} ${swpc} ${polarityChip(r)} ${latitudeFlag(r)}
+        <b>${esc(holeName(r))}</b>${parts} ${swpc} ${polarityChip(r)} ${latitudeFlag(r)}${held}
       </div>
       <div class="ch-region-body">${items.map(i => `<span class="ch-item">${i}</span>`).join('')}</div>
     </li>`;
@@ -159,7 +162,7 @@ function regionRow(r, now) {
 function markers(holes) {
   return holes.filter(r => r.x_norm != null && r.y_norm != null).map(r => {
     const pol = r.polarity === '+' ? 'pos' : r.polarity === '-' ? 'neg' : 'mixed';
-    return `<span class="ch-marker ch-marker-${pol}" style="left:${(r.x_norm * 100).toFixed(2)}%;top:${(r.y_norm * 100).toFixed(2)}%">${esc(holeName(r))}</span>`;
+    return `<span class="ch-marker ch-marker-${pol}${r.held ? ' is-held' : ''}" style="left:${(r.x_norm * 100).toFixed(2)}%;top:${(r.y_norm * 100).toFixed(2)}%">${esc(holeName(r))}</span>`;
   }).join('');
 }
 

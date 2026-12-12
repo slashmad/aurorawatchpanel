@@ -120,6 +120,24 @@ test('a long coronal hole in several parts shows one entry with its passage span
   await expect(card.locator('.ch-marker')).toHaveText(['CH 15', 'CH 15', 'CH 15']);
 });
 
+test('a hole the latest frame missed stays listed with when it was last seen', async ({ page }) => {
+  // CH 16 on 12 Dec 2026 fell just below the threshold at 11:48 while still on the disk.
+  const data = latest();
+  const lastSeen = iso(now - 50 * 60000);
+  data.regions.push({ label: 4, track_id: 51, swpc_number: 16, swpc_source: 'auto', area_pct: 0.4, area_1e9_km2: 11,
+    lat_deg: 15.6, lon_deg: 46.3, x_norm: 0.78, y_norm: 0.39, polarity: '+', b_mean_g: 3.1,
+    cm_passage: iso(now - 3.5 * day), hss_start: iso(now - 1.5 * day), hss_end: iso(now + 0.5 * day),
+    geoeffective: true, held: true, last_seen: lastSeen });
+  await openDashboard(page, { '/api/coronal_holes/latest': () => data });
+  const card = page.locator('#coronal-hole-card');
+  const row = card.locator('.ch-region.is-held');
+  await expect(row).toHaveCount(1);
+  await expect(row).toContainText('CH 16');
+  await expect(row.locator('.ch-held')).toContainText('last seen');
+  await expect(card.locator('.ch-region:not(.is-held)')).toHaveCount(3);
+  await expect(card.locator('.ch-marker.is-held')).toHaveText('CH 16');
+});
+
 test('coronal hole card flags an analysis that stopped updating', async ({ page }) => {
   await openDashboard(page, { '/api/coronal_holes/latest': () => latest({ ageMinutes: 300 }) });
   const meta = page.locator('#coronal-hole-card .ch-meta');

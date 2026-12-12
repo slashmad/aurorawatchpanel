@@ -2010,6 +2010,8 @@ span:hover > .rt-tooltip {
 }
 #coronal-hole-card .ch-marker-pos { border-color: #f87171; }
 #coronal-hole-card .ch-marker-neg { border-color: #60a5fa; }
+#coronal-hole-card .ch-marker.is-held { border-style: dashed; opacity: 0.75; }
+#coronal-hole-card .ch-region.is-held { opacity: 0.85; }
 #coronal-hole-card .ch-meta { font-size: 0.92em; margin-top: 0.55em; color: #d4eeff; }
 #coronal-hole-card .ch-meta.is-stale { color: #fbbf24; }
 #coronal-hole-card .ch-warn { color: #fbbf24; font-size: 0.86em; margin-top: 0.3em; }

@@ -6,6 +6,7 @@ the AWP dashboard reads. The legacy 193 table `coronal_holes` is no longer read.
 """
 from __future__ import annotations
 
+import math
 from calendar import monthrange
 from datetime import date, datetime, timedelta, timezone
 
@@ -23,6 +24,10 @@ HSS_DELAY_DAYS = (2.0, 4.0)
 PREDICTION_ROTATIONS = 6
 PREDICTION_MIN_AREA = 0.003
 GEOEFFECTIVE_LAT = 35.0
+# A hole the latest frames miss (it fell just below the detection threshold) stays listed
+# while it is still on the visible disk, for at most HOLD_HOURS after it was last seen.
+HOLD_HOURS = 48.0
+HOLD_MAX_LON = 80.0
 
 
 # ---------------------------------------------------------------------------
@@ -145,7 +150,50 @@ def _region_out(r: dict) -> dict:
         "track_polarity": r.get("track_polarity"),
         "track_b_mean_g": _num(r.get("track_b_mean_g"), 2),
         "geoeffective": bool(r.get("geoeffective")),
+        # Not found in this frame: kept from its last detection and rotated to now.
+        "held": bool(r.get("held")),
+        "last_seen": _iso(r.get("track_last_seen")) if r.get("held") else None,
     }
+
+
+def _disk_xy(lat: float, lon: float, f: dict) -> tuple[float, float] | None:
+    """Normalised image position (origin top-left) of a point on the frame's disk."""
+    cx, cy, r, b0 = f.get("disk_cx"), f.get("disk_cy"), f.get("disk_r"), f.get("b0_deg") or 0.0
+    if not (cx and cy and r):
+        return None
+    la, lo, b = math.radians(lat), math.radians(lon), math.radians(b0)
+    x = math.cos(la) * math.sin(lo)
+    y = math.sin(la) * math.cos(b) - math.cos(la) * math.cos(lo) * math.sin(b)
+    # The frames are square and centred on the Sun, so the image spans 2 * centre.
+    return (cx + r * x) / (2 * cx + 1), (cy - r * y) / (2 * cy + 1)
+
+
+def _held_regions(f: dict, regions: list[dict]) -> list[dict]:
+    """Recently seen holes missing from frame `f` that are still on its visible disk."""
+    l0 = f.get("l0_deg")
+    if l0 is None:
+        return []
+    tracks = {r["track_id"] for r in regions if r.get("track_id") is not None}
+    numbers = {r["swpc_number"] for r in regions if r.get("swpc_number") is not None}
+    rows = _query("""
+        SELECT r.*, t.swpc_number, t.swpc_source, t.swpc_polarity, t.swpc_confidence, t.previous_track_id,
+               t.cm_passage AS track_cm_passage, t.polarity AS track_polarity, t.b_mean_g AS track_b_mean_g,
+               t.last_seen AS track_last_seen
+        FROM coronal_hole_tracks t
+        JOIN coronal_hole_regions r ON r.track_id = t.id AND r.timestamp = t.last_seen
+        WHERE t.last_seen < %s AND t.last_seen >= %s
+        ORDER BY r.area_frac DESC""", (f["timestamp"], f["timestamp"] - timedelta(hours=HOLD_HOURS)))
+    out = []
+    for r in rows:
+        if r["track_id"] in tracks or (r.get("swpc_number") is not None and r["swpc_number"] in numbers):
+            continue
+        lon = (float(r["carrington_lon"]) - float(l0) + 180.0) % 360.0 - 180.0
+        if abs(lon) > HOLD_MAX_LON:
+            continue                          # rotated off the visible disk
+        xy = _disk_xy(float(r["lat_deg"]), lon, f)
+        out.append({**r, "held": True, "lon_deg": lon,
+                    "x_norm": xy[0] if xy else None, "y_norm": xy[1] if xy else None})
+    return out
 
 
 def _track_out(t: dict) -> dict:
@@ -205,6 +253,7 @@ def latest_coronal_holes(at: str | None = None):
                t.cm_passage AS track_cm_passage, t.polarity AS track_polarity, t.b_mean_g AS track_b_mean_g
         FROM coronal_hole_regions r LEFT JOIN coronal_hole_tracks t ON t.id = r.track_id
         WHERE r.frame_id = %s ORDER BY r.area_frac DESC""", (f["id"],))
+    regions += _held_regions(f, regions)
     prev = _query("SELECT timestamp FROM coronal_hole_frames WHERE timestamp < %s ORDER BY timestamp DESC LIMIT 1",
                   (f["timestamp"],))
     nxt = _query("SELECT timestamp FROM coronal_hole_frames WHERE timestamp > %s ORDER BY timestamp ASC LIMIT 1",

@@ -125,6 +125,50 @@ class CoronalHoleSqlTest(unittest.TestCase):
             self.assertTrue(client.get("/api/coronal_hole_rotations").json()["rotations"])
 
 
+    def test_a_hole_missed_by_the_latest_frame_stays_listed_while_on_the_disk(self):
+        import coronal_hole_detection as chd
+        from fastapi import FastAPI
+        from fastapi.testclient import TestClient
+
+        import routes_coronal_holes as rc
+
+        t0 = datetime.now(UTC).replace(microsecond=0) - timedelta(days=3)
+        seen = self.analyse(t0, math_sin(20.0))
+
+        def quiet(when):
+            img = disk_with_hole(0, 0)
+            img[img == 25] = 120                     # the hole falls below the threshold
+            det = chd.detect(img, when, use_ephemeris_radius=False)
+            self.assertEqual(det.regions, [])
+            fid, _ = self.store.save_frame(self.conn, det, f"SDO_211_{when:%Y%m%dT%H%M%S}Z.jpg", None, when)
+            self.store.track_frame(self.conn, fid, when, det.carrington_rotation, [])
+
+        app = FastAPI()
+        app.include_router(rc.router, prefix="/api")
+        client = TestClient(app)
+
+        def latest(when):
+            with mock.patch.object(rc, "get_db", connect):
+                return client.get("/api/coronal_holes/latest", params={"at": when.isoformat()}).json()
+
+        quiet(t0 + timedelta(hours=2))
+        held = latest(t0 + timedelta(hours=2))["regions"]
+        self.assertEqual(len(held), 1)
+        r = held[0]
+        self.assertTrue(r["held"])
+        self.assertEqual(r["last_seen"], t0.strftime("%Y-%m-%dT%H:%M:%SZ"))
+        self.assertAlmostEqual(r["lon_deg"], seen.regions[0].lon_deg + 2 / 24 * 13.2, delta=0.5)   # rotated on
+        self.assertAlmostEqual(r["x_norm"], seen.regions[0].x_norm + 0.006, delta=0.01)
+        self.assertAlmostEqual(r["y_norm"], seen.regions[0].y_norm, delta=0.01)
+
+        quiet(t0 + timedelta(hours=50))              # held too long
+        self.assertEqual(latest(t0 + timedelta(hours=50))["regions"], [])
+        with mock.patch.object(rc, "HOLD_MAX_LON", 21.0):     # rotated past the limit
+            self.assertEqual(latest(t0 + timedelta(hours=2))["regions"], [])
+        self.analyse(t0 + timedelta(hours=3), math_sin(21.6))  # found again: listed once, not held
+        found = latest(t0 + timedelta(hours=3))["regions"]
+        self.assertEqual([x["held"] for x in found], [False])
+
     def test_one_swpc_area_merges_our_parts_into_one_numbered_track(self):
         import coronal_hole_footprint as fp
         from coronal_hole_tracking import TrackState
